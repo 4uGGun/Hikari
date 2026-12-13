@@ -1,0 +1,38 @@
+{
+  "id": "hikari.demo",
+  "name": "Hikari Demo",
+  "version": 2,
+  "apiVersion": 1,
+  "language": "ru",
+  "domains": [
+    "interactive-examples.mdn.mozilla.net"
+  ],
+  "popular": true,
+  "settings": [
+    {
+      "key": "hideFromPopular",
+      "type": "switch",
+      "label": "Скрыть клип из популярного",
+      "description": "Клип по-прежнему можно найти через поиск.",
+      "default": false
+    },
+    {
+      "key": "titleLanguage",
+      "type": "select",
+      "label": "Язык названия",
+      "default": "both",
+      "options": [
+        { "value": "both", "label": "Русский и английский" },
+        { "value": "ru", "label": "Русский" },
+        { "value": "en", "label": "Английский" }
+      ]
+    },
+    {
+      "key": "titlePrefix",
+      "type": "text",
+      "label": "Префикс названия",
+      "default": "",
+      "maxLength": 24
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+# Baseline profile: code on the start path that ART compiles ahead of time right after install,
+# so the first launches don't run it in the interpreter. The libraries (Compose, Room, OkHttp...)
+# bring their own profiles; these are the app's classes. A generated profile (Macrobenchmark on a
+# device) would be more complete; until then this covers the start-up classes.
+HSPLapp/hikari/App;->**(**)**
+HSPLapp/hikari/CrashHandler;->**(**)**
+HSPLapp/hikari/AppContainer;->**(**)**
+HSPLapp/hikari/MainActivity;->**(**)**
+HSPLapp/hikari/data/SettingsRepository;->**(**)**
+HSPLapp/hikari/data/AppSettings;->**(**)**
+HSPLapp/hikari/util/Diag;->**(**)**
+HSPLapp/hikari/ui/HikariAppKt;->**(**)**
+HSPLapp/hikari/ui/theme/ThemeKt;->**(**)**

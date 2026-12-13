@@ -1,0 +1,24 @@
+<resources>
+    <color name="hikari_bg">#FF0A0A12</color>
+    <color name="hikari_pink">#FFFF5C8A</color>
+    <color name="hikari_violet">#FFA855F7</color>
+
+    <style name="Theme.Hikari" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/hikari_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">@color/hikari_pink</item>
+        <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="28" xmlns:tools="http://schemas.android.com/tools">shortEdges</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/hikari_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash</item>
+        <item name="postSplashScreenTheme">@style/Theme.Hikari</item>
+    </style>
+
+    <style name="Theme.Hikari.Player" parent="Theme.Hikari">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>

@@ -1,0 +1,893 @@
+// Media3's player API is marked @UnstableApi: this file uses it knowingly, without passing the
+// requirement on to its callers. Kotlin's own @OptIn does not apply to a Java marker like this one.
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package app.hikari.ui.player
+
+import app.hikari.player.QualityPick
+import app.hikari.data.SettingsRepository
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Rational
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.annotation.DrawableRes
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import app.hikari.torrent.TorrServerClient
+import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
+import app.hikari.player.HikariRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
+import androidx.media3.common.Format
+import app.hikari.util.Diag
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ClippingMediaSource
+import app.hikari.R
+import app.hikari.player.ExternalAudio
+import app.hikari.player.ExternalAudioSource
+import app.hikari.player.StreamProbe
+import app.hikari.player.externalAudio
+import app.hikari.player.ShortsClip
+import app.hikari.player.ShortsClipPicker
+import app.hikari.player.ShortsEpisode
+import app.hikari.player.ShortsFeed
+import app.hikari.container
+import app.hikari.data.ThemeMode
+import app.hikari.ui.theme.HikariTheme
+import app.hikari.ui.webview.WebViewActivity
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+class PlayerActivity : ComponentActivity() {
+    private val vm: PlayerViewModel by viewModels {
+        viewModelFactory { initializer { PlayerViewModel(applicationContext.container) } }
+    }
+    private lateinit var player: ExoPlayer
+    private var inPip by mutableStateOf(false)
+    private var preparedToken = -1
+    private var current: Playback? = null
+
+    /** The decoders: the phone's, and FFmpeg for what they cannot play. */
+    private lateinit var renderers: HikariRenderersFactory
+
+    /** The playback whose chosen torrent dub was switched to. */
+    private var externalAudioFor = -1
+    private var triedAsHls = false
+    private var videoAspect: Rational? = null
+    private var shortsMode by mutableStateOf(false)
+    private var shortsClipReady by mutableStateOf(false)
+    private var shortsOrder: List<ShortsEpisode> = emptyList()
+    private val shortsClips = mutableMapOf<ShortsEpisode, ShortsClip>()
+    private var shortsIndex = -1
+    private var shortsClip: ShortsClip? = null
+    private var shortsPrimedToken = -1
+    private var shortsClipToken = -1
+    private var shortsFailureEpisode = -1L
+    private var shortsConsecutiveFailures = 0
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra(EXTRA_CONTROL, 0)) {
+                CONTROL_PLAY_PAUSE -> if (player.isPlaying) player.pause() else player.play()
+                // The step can be changed in the player, so it is read on every press.
+                CONTROL_REWIND -> player.seekTo((player.currentPosition - seekStepMs()).coerceAtLeast(0))
+                CONTROL_FORWARD -> player.seekTo(player.currentPosition + seekStepMs())
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        hideSystemBars()
+
+        val c = applicationContext.container
+        val settings = c.settings.current
+        if (savedInstanceState == null && settings.incognito) {
+            android.widget.Toast.makeText(this, "Инкогнито: серия не попадёт в историю", android.widget.Toast.LENGTH_SHORT).show()
+        }
+        val step = settings.seekStepSec.coerceAtLeast(1) * 1000L
+        // The phone's own decoders first; what they cannot play (10-bit H.264, AC3, DTS, TrueHD…) goes to FFmpeg.
+        renderers = HikariRenderersFactory(this)
+        player = ExoPlayer.Builder(this, renderers)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .setLoadControl(
+                // Start as soon as a second of video is buffered instead of the default 2.5 s.
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+                    .build(),
+            )
+            .setSeekBackIncrementMs(step)
+            .setSeekForwardIncrementMs(step)
+            .build()
+        player.setPlaybackSpeed(settings.defaultSpeed)
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setPreferredTextLanguages("ru", "en")
+            .build()
+        player.addListener(listener)
+
+        ContextCompat.registerReceiver(this, pipReceiver, IntentFilter(ACTION_PIP_CONTROL), ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        shortsMode = intent.getBooleanExtra(EXTRA_SHORTS, false)
+        requestedOrientation = if (shortsMode) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (shortsMode) lifecycleScope.launch { startShorts() } else openFromIntent(intent)
+
+        lifecycleScope.launch {
+            vm.state.collect { s ->
+                val pb = s.playback
+                if (pb != null && pb.token != preparedToken) {
+                    preparedToken = pb.token
+                    shortsPrimedToken = -1
+                    shortsClipToken = -1
+                    shortsClipReady = false
+                    shortsClip = null
+                    shortsFailureEpisode = -1L
+                    prepare(if (shortsMode) pb.copy(startPositionMs = 0) else pb, asHls = false)
+                } else if (pb == null && current != null && current?.episodeId != s.episode?.id) {
+                    current = null
+                    player.stop()
+                    player.clearMediaItems()
+                }
+                if (shortsMode && s.playback == null && s.error != null && s.episode?.id != null && shortsFailureEpisode != s.episode.id) {
+                    shortsFailureEpisode = s.episode.id
+                    lifecycleScope.launch {
+                        delay(1_800)
+                        if (shortsMode && vm.state.value.episode?.id == s.episode.id && vm.state.value.playback == null) nextShort(failed = true)
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            vm.messages.collect { Toast.makeText(this@PlayerActivity, it, Toast.LENGTH_SHORT).show() }
+        }
+        lifecycleScope.launch {
+            while (true) {
+                delay(5_000)
+                if (player.isPlaying) saveProgress()
+            }
+        }
+
+        setContent {
+            val appSettings by c.settings.state.collectAsStateWithLifecycle()
+            val state by vm.state.collectAsStateWithLifecycle()
+            HikariTheme(appSettings.copy(themeMode = ThemeMode.DARK, amoled = true), scaleUi = false) {
+                PlayerScreen(
+                    state = state,
+                    player = player,
+                    settings = appSettings,
+                    inPip = inPip,
+                    actions = actions,
+                    shortsMode = shortsMode,
+                    shortsReady = shortsClipReady,
+                    onShortsSwipe = { next -> if (next) nextShort() else previousShort() },
+                )
+            }
+        }
+    }
+
+    private val actions = object : PlayerActions {
+        override fun back() = finish()
+        override fun next() {
+            saveProgress()
+            if (shortsMode) nextShort() else vm.playNext()
+        }
+        override fun prev() {
+            saveProgress()
+            if (shortsMode) previousShort() else vm.playPrev()
+        }
+        override fun playEpisode(id: Long) {
+            saveProgress()
+            vm.playEpisode(id)
+        }
+        override fun selectVideo(hoster: Int, video: Int) = vm.selectVideo(hoster, video, player.currentPosition)
+        override fun selectVariants(variants: List<Pair<Int, Int>>, pick: QualityPick, byDub: Boolean) =
+            vm.selectVariants(variants, pick, byDub, player.currentPosition)
+        override fun loadHoster(hoster: Int) {
+            vm.loadHoster(hoster, force = true)
+        }
+        override fun loadAllHosters() = vm.loadAllHosters()
+        override fun retry() = vm.retry(player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0))
+        override fun refreshLink() = vm.retry(
+            player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0), refreshLink = true,
+        )
+        override fun openWebView(url: String) {
+            val s = vm.state.value
+            startActivity(WebViewActivity.intent(this@PlayerActivity, url, s.sourceId, s.animeTitle))
+        }
+        override fun chooseExternalAudio(track: eu.kanade.tachiyomi.animesource.model.Track) =
+            vm.chooseExternalAudio(track, player.currentPosition.coerceAtLeast(0))
+
+        override fun keepOwnAudio() = vm.keepOwnAudio()
+
+        override fun openExternal() {
+            val s = vm.state.value
+            val pb = s.playback ?: return
+            if (pb.restrictedClient != null) {
+                Toast.makeText(this@PlayerActivity, "Этот источник воспроизводится только в Hikari", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val title = listOf(s.animeTitle, s.episodeTitle).filter { it.isNotBlank() }.joinToString(" — ")
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(Uri.parse(pb.video.videoUrl), "video/*")
+                .putExtra("title", title)
+                // MX Player, Just Player and others: start position (ms) and request headers as key/value pairs.
+                .putExtra("position", player.currentPosition.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                .putExtra("headers", pb.headers.flatMap { (k, v) -> listOf(k, v) }.toTypedArray())
+                .putExtra("secure_uri", true)
+            saveProgress()
+            player.pause()
+            try {
+                startActivity(Intent.createChooser(intent, "Открыть в плеере"))
+            } catch (e: android.content.ActivityNotFoundException) {
+                Toast.makeText(this@PlayerActivity, "Не найден подходящий видеоплеер", Toast.LENGTH_SHORT).show()
+            }
+        }
+        override fun enterPip() {
+            enterPipIfPossible()
+        }
+        override fun markSkip(ending: Boolean) = vm.markSkipStart(ending, player.currentPosition)
+        override fun resetSkip() = vm.resetSkipShift()
+        override val pipSupported: Boolean
+            get() = Build.VERSION.SDK_INT >= 26 && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        override fun setSubtitleScale(scale: Float) = applicationContext.container.settings.setSubtitleScale(scale)
+        override fun editSettings(edit: (SettingsRepository) -> Unit) = edit(applicationContext.container.settings)
+        override fun rotate() {
+            @Suppress("DEPRECATION")
+            val rotation = if (Build.VERSION.SDK_INT >= 30) display?.rotation else windowManager.defaultDisplay.rotation
+            requestedOrientation = if (rotation == android.view.Surface.ROTATION_270) {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            } else {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            }
+        }
+        override var brightness: Float
+            get() = window.attributes.screenBrightness
+            set(value) {
+                window.attributes = window.attributes.apply { screenBrightness = value }
+            }
+    }
+
+    private val listener = object : Player.Listener {
+        // A dub of the torrent chosen in «Аудиодорожка» names its own tracks: it is switched to once the tracks
+        // are known, found by the file it came from.
+        override fun onTracksChanged(tracks: Tracks) {
+            val pb = current ?: return
+            val wanted = pb.selectAudioUrl ?: return
+            if (externalAudioFor == pb.token) return
+            val group = tracks.groups.firstOrNull {
+                it.type == C.TRACK_TYPE_AUDIO && it.isSupported && it.getTrackFormat(0).externalAudio?.url == wanted
+            } ?: return
+            externalAudioFor = pb.token
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, 0))
+                .build()
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && shortsMode && shortsClipToken != current?.token) {
+                player.pause()
+                return
+            }
+            if (isPlaying) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                saveProgress()
+            }
+            updatePipParams()
+        }
+
+        // The video it opened is ready to play: it has let go of whatever it was reading before, so the torrent
+        // played before this one can be closed on TorrServer.
+        override fun onRenderedFirstFrame() {
+            current?.let { vm.streamReleased(it.token) }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) {
+                if (shortsMode) {
+                    prepareShortClipWhenReady()
+                    return
+                }
+                current?.let { vm.streamReleased(it.token) }
+            }
+            if (playbackState == Player.STATE_ENDED) {
+                val pb = current ?: return
+                if (shortsMode) {
+                    nextShort()
+                    return
+                }
+                val duration = player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+                // On screen the countdown card starts the next one; in the mini window or behind other apps — at once.
+                vm.onEnded(duration, pb.episodeId, countdown = !inPip && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                val w = (videoSize.width * videoSize.pixelWidthHeightRatio).toInt().coerceAtLeast(1)
+                val ratio = w.toFloat() / videoSize.height
+                videoAspect = when {
+                    ratio > 2.39f -> Rational(239, 100)
+                    ratio < 1 / 2.39f -> Rational(100, 239)
+                    else -> Rational(w, videoSize.height)
+                }
+                updatePipParams()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val pb = current ?: return
+            // It did not start, so it is not reading the previous stream either: that torrent can be closed.
+            vm.streamReleased(pb.token)
+            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                player.seekToDefaultPosition()
+                player.prepare()
+                return
+            }
+            // A server's answer: which file it was for — the video, or a subtitle or dub file of its own — is told in
+            // the journal; such a file that did not load is left out, and the video goes on without it.
+            failedRequest(error)?.let { e ->
+                val url = e.dataSpec.uri.toString()
+                val video = pb.video
+                val what = when {
+                    video.subtitleTracks.any { it.url == url } -> "субтитры"
+                    video.audioTracks.any { it.url == url } -> "озвучка"
+                    else -> "видео"
+                }
+                val size = e.headerFields.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }?.value?.firstOrNull()
+                    ?.substringAfterLast('/')?.takeIf { it != "*" }
+                Diag.w("Player", "Ответ ${e.responseCode} ($what): ${Uri.parse(url).lastPathSegment ?: url} с байта ${e.dataSpec.position}" + (size?.let { ", размер $it" } ?: ""))
+                if (what != "видео") {
+                    vm.withoutBrokenTrack(url, player.currentPosition.coerceAtLeast(pb.startPositionMs))
+                    return
+                }
+            }
+            rendererFormat(error)?.let { f ->
+                Diag.w("Player", "Не декодируется: ${f.sampleMimeType} ${f.codecs.orEmpty()} ${if (f.width > 0) "${f.width}x${f.height}" else "${f.channelCount} кан."} (${error.errorCodeName})")
+            }
+            // A decoder of the phone took the video and failed on it (10-bit H.264): again from here, with FFmpeg.
+            val videoType = rendererFormat(error)?.sampleMimeType?.takeIf { it.startsWith("video/") }
+            if (error.errorCode in DECODER_ERRORS && videoType != null && videoType !in renderers.softwareVideo) {
+                renderers.softwareVideo = renderers.softwareVideo + videoType
+                Diag.i("Player", "Видео $videoType играет FFmpeg: декодер телефона не справился")
+                prepare(pb.copy(startPositionMs = player.currentPosition.coerceAtLeast(pb.startPositionMs)), asHls = triedAsHls)
+                return
+            }
+            val parsing = error.errorCode in PARSING_ERRORS
+            if (parsing && !triedAsHls && (pb.mimeType ?: guessMime(pb.video.videoUrl)) == null) {
+                prepare(pb.copy(startPositionMs = player.currentPosition), asHls = true)
+                return
+            }
+            if (error.errorCode in UNEXPLAINED_ERRORS) {
+                journalUnexpected(error)
+            } else {
+                Diag.w("Player", "Воспроизведение прервано (${error.errorCodeName}): ${describe(error)}")
+            }
+            if (shortsMode) {
+                nextShort(failed = true)
+                return
+            }
+            vm.onPlaybackError(playbackProblem(error), player.currentPosition.coerceAtLeast(pb.startPositionMs))
+        }
+    }
+
+    /**
+     * An error whose code says nothing — ERROR_CODE_FAILED_RUNTIME_CHECK is every IllegalStateException and
+     * IllegalArgumentException the playback thread threw, whatever they were about.
+     *
+     * The player catches such an exception itself, so no crash report is written for it and the journal would
+     * otherwise keep the code alone: the one thing that says where it came from — the exception and where it was
+     * thrown — would be lost, and a report of it is impossible to act on.
+     */
+    private fun journalUnexpected(error: PlaybackException) {
+        val root = generateSequence(error.cause ?: error) { it.cause }.last()
+        val where = root.stackTrace.take(8).joinToString("") { "\n    at ${it.className}.${it.methodName}:${it.lineNumber}" }
+        Diag.e("Player", "Воспроизведение прервано (${error.errorCodeName})$where", error)
+    }
+
+    private fun prepare(pb: Playback, asHls: Boolean, clip: ShortsClip? = null) {
+        // Another video: the phone's decoders are tried first again (not when only its audio changed).
+        if (pb.video.videoUrl != current?.video?.videoUrl) renderers.softwareVideo = emptySet()
+        current = pb
+        triedAsHls = asHls
+        val video = pb.video
+        val client = pb.restrictedClient ?: if (TorrServerClient.streamTarget(video.videoUrl) != null) {
+            vm.torrentStreamClient
+        } else {
+            applicationContext.container.videoClient
+        }
+        val http = OkHttpDataSource.Factory(client).setDefaultRequestProperties(pb.headers)
+        // A Hikari manifest and its child playlists/tracks must use the same restricted HTTPS client.
+        val dataSource = if (pb.restrictedClient != null) http else DefaultDataSource.Factory(this, http)
+        val factory = DefaultMediaSourceFactory(dataSource)
+        val subtitles = subtitleConfigs(video.subtitleTracks)
+        val item = MediaItem.Builder()
+            .setUri(Uri.parse(video.videoUrl))
+            .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else pb.mimeType ?: guessMime(video.videoUrl))
+            .setSubtitleConfigurations(subtitles)
+            .build()
+        var source: MediaSource = factory.createMediaSource(item)
+        if (video.audioTracks.isNotEmpty()) {
+            // Every dub file carries its own name into the player (ExternalAudioSource), so «Аудиодорожка» tells
+            // these tracks from the video's own ones and names them without reading how Media3 merged the sources.
+            //
+            // Only the dub chosen is merged, so choosing another one opens the video again (a second of loading).
+            // Media3 cannot add a source to a video already prepared — MergingMediaSource is fixed when it is
+            // built — and merging every dub up front instead was weighed and turned down: ExoPlayer prepares all
+            // of its children before playback starts, so the video would wait for the header of every dub file to
+            // arrive from the swarm (up to MAX_TRACKS of them) at the very moment that is already the slowest.
+            // It would also mean turning clipDurations off below, or one short dub would cut the episode short.
+            val audio = video.audioTracks.mapIndexed { i, track ->
+                val file = factory.createMediaSource(
+                    MediaItem.Builder().setUri(Uri.parse(track.url)).setMimeType(guessMime(track.url)).build(),
+                )
+                ExternalAudioSource(file, ExternalAudio(track.url, track.lang.ifBlank { "Внешняя дорожка ${i + 1}" }))
+            }
+            source = MergingMediaSource(true, true, source, *audio.toTypedArray())
+        }
+        val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
+        if (activeClip != null) source = ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
+        player.setMediaSource(
+            source,
+            if (activeClip != null) pb.startPositionMs.coerceIn(0, activeClip.durationMs) else pb.startPositionMs.coerceAtLeast(0),
+        )
+        player.prepare()
+        player.playWhenReady = !shortsMode || activeClip != null
+    }
+
+    private suspend fun startShorts() {
+        val candidates = runCatching {
+            withContext(Dispatchers.IO) { ShortsFeed.candidates(applicationContext.container) }
+        }.getOrDefault(emptyList())
+        if (candidates.isEmpty()) {
+            Toast.makeText(this, "Нет серий из доступного видеoисточника", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        shortsOrder = candidates.shuffled()
+        shortsClips.clear()
+        shortsIndex = -1
+        shortsConsecutiveFailures = 0
+        nextShort()
+    }
+
+    private fun nextShort(failed: Boolean = false) {
+        if (failed) {
+            shortsConsecutiveFailures++
+            if (shortsOrder.isNotEmpty() && shortsConsecutiveFailures >= shortsOrder.size) {
+                Toast.makeText(this, "Не удалось запустить случайные фрагменты. Попробуй другой источник.", Toast.LENGTH_LONG).show()
+                finish()
+                return
+            }
+        }
+        if (shortsOrder.isEmpty()) {
+            lifecycleScope.launch { startShorts() }
+            return
+        }
+        if (shortsIndex + 1 >= shortsOrder.size) {
+            val previous = shortsOrder.getOrNull(shortsIndex)
+            shortsOrder = shortsOrder.shuffled().let { shuffled ->
+                if (shuffled.size > 1 && shuffled.first() == previous) shuffled.drop(1) + shuffled.first() else shuffled
+            }
+            shortsIndex = 0
+        } else {
+            shortsIndex++
+        }
+        openShortAtIndex()
+    }
+
+    private fun previousShort() {
+        if (shortsIndex <= 0) return
+        shortsIndex--
+        openShortAtIndex()
+    }
+
+    private fun openShortAtIndex() {
+        val target = shortsOrder.getOrNull(shortsIndex) ?: return
+        shortsClip = shortsClips[target]
+        shortsClipToken = -1
+        shortsClipReady = false
+        shortsPrimedToken = -1
+        shortsFailureEpisode = -1L
+        player.stop()
+        player.clearMediaItems()
+        val sameEpisode = vm.state.value.animeId == target.animeId && vm.state.value.episode?.id == target.episodeId
+        val activePlayback = current
+        if (sameEpisode && activePlayback != null) {
+            if (shortsClip == null) {
+                prepare(activePlayback.copy(startPositionMs = 0), asHls = triedAsHls)
+            } else {
+                shortsClipToken = activePlayback.token
+                shortsClipReady = true
+                prepare(activePlayback.copy(startPositionMs = 0), asHls = triedAsHls, clip = shortsClip)
+            }
+        } else {
+            current = null
+            vm.open(target.animeId, target.episodeId, shortsMode = true)
+        }
+    }
+
+    private fun prepareShortClipWhenReady() {
+        if (!shortsMode) return
+        val pb = current ?: return
+        if (shortsClipToken == pb.token) {
+            shortsConsecutiveFailures = 0
+            player.playWhenReady = true
+            vm.streamReleased(pb.token)
+            return
+        }
+        if (shortsPrimedToken == pb.token) return
+        shortsPrimedToken = pb.token
+        val duration = player.duration
+        if (duration <= 0 || duration == C.TIME_UNSET || !player.isCurrentMediaItemSeekable) {
+            nextShort(failed = true)
+            return
+        }
+        lifecycleScope.launch {
+            val target = shortsOrder.getOrNull(shortsIndex) ?: return@launch
+            val clip = shortsClips[target] ?: run {
+                val marks = withContext(Dispatchers.IO) {
+                    kotlinx.coroutines.withTimeoutOrNull(2_500L) { vm.shortsTimestamps(duration) }.orEmpty()
+                }
+                ShortsClipPicker.pick(duration, marks)
+            }
+            if (shortsMode && current?.token == pb.token && clip != null) {
+                shortsClips[target] = clip
+                shortsClip = clip
+                shortsClipToken = pb.token
+                shortsClipReady = true
+                prepare(pb.copy(startPositionMs = 0), asHls = triedAsHls, clip = clip)
+            } else if (shortsMode && current?.token == pb.token) {
+                nextShort(failed = true)
+            }
+        }
+    }
+
+    private fun saveProgress() {
+        if (shortsMode) return
+        val pb = current ?: return
+        val duration = player.duration
+        if (duration == C.TIME_UNSET || duration <= 0) return
+        if (player.playbackState == Player.STATE_IDLE) return
+        vm.saveProgress(player.currentPosition, duration, pb.episodeId)
+    }
+
+    private fun openFromIntent(intent: Intent) {
+        val animeId = intent.getLongExtra(EXTRA_ANIME, -1)
+        val episodeId = intent.getLongExtra(EXTRA_EPISODE, -1)
+        if (animeId < 0 || episodeId < 0) {
+            finish()
+            return
+        }
+        vm.open(animeId, episodeId)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        saveProgress()
+        shortsMode = intent.getBooleanExtra(EXTRA_SHORTS, false)
+        requestedOrientation = if (shortsMode) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (shortsMode) lifecycleScope.launch { startShorts() } else openFromIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        saveProgress()
+        if (!isInPictureInPictureMode) player.pause()
+    }
+
+    override fun onDestroy() {
+        saveProgress()
+        runCatching { unregisterReceiver(pipReceiver) }
+        player.removeListener(listener)
+        player.release()
+        super.onDestroy()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (shortsMode) return
+        if (Build.VERSION.SDK_INT in 26..30 && applicationContext.container.settings.current.autoPip && player.isPlaying) {
+            enterPipIfPossible()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
+            // The PiP window was dismissed by the user.
+            player.pause()
+            finish()
+        }
+    }
+
+    private fun enterPipIfPossible() {
+        if (shortsMode) return
+        if (!actions.pipSupported || Build.VERSION.SDK_INT < 26) return
+        runCatching { enterPictureInPictureMode(buildPipParams() ?: return) }
+    }
+
+    private fun updatePipParams() {
+        if (!actions.pipSupported || Build.VERSION.SDK_INT < 26) return
+        runCatching { setPictureInPictureParams(buildPipParams() ?: return) }
+    }
+
+    private fun buildPipParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < 26) return null
+        val builder = PictureInPictureParams.Builder()
+        videoAspect?.let { builder.setAspectRatio(it) }
+        val playing = player.isPlaying
+        builder.setActions(
+            listOf(
+                remoteAction(R.drawable.ic_pip_rewind, "Назад", CONTROL_REWIND),
+                if (playing) remoteAction(R.drawable.ic_pip_pause, "Пауза", CONTROL_PLAY_PAUSE)
+                else remoteAction(R.drawable.ic_pip_play, "Смотреть", CONTROL_PLAY_PAUSE),
+                remoteAction(R.drawable.ic_pip_forward, "Вперёд", CONTROL_FORWARD),
+            ),
+        )
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setAutoEnterEnabled(applicationContext.container.settings.current.autoPip && playing)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun remoteAction(@DrawableRes icon: Int, title: String, control: Int): RemoteAction {
+        val intent = PendingIntent.getBroadcast(
+            this,
+            control,
+            Intent(ACTION_PIP_CONTROL).setPackage(packageName).putExtra(EXTRA_CONTROL, control),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return RemoteAction(Icon.createWithResource(this, icon), title, title, intent)
+    }
+
+    private fun seekStepMs(): Long = applicationContext.container.settings.current.seekStepSec.coerceAtLeast(1) * 1000L
+
+    private fun hideSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).run {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    companion object {
+        private const val EXTRA_ANIME = "anime_id"
+        private const val EXTRA_EPISODE = "episode_id"
+        private const val EXTRA_SHORTS = "shorts_mode"
+        private const val ACTION_PIP_CONTROL = "app.hikari.PIP_CONTROL"
+        private const val EXTRA_CONTROL = "control"
+        private const val CONTROL_PLAY_PAUSE = 1
+        private const val CONTROL_REWIND = 2
+        private const val CONTROL_FORWARD = 3
+
+        private val PARSING_ERRORS = setOf(
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        )
+
+        fun intent(context: Context, animeId: Long, episodeId: Long): Intent =
+            Intent(context, PlayerActivity::class.java)
+                .putExtra(EXTRA_ANIME, animeId)
+                .putExtra(EXTRA_EPISODE, episodeId)
+
+        fun shortsIntent(context: Context): Intent = Intent(context, PlayerActivity::class.java)
+            .putExtra(EXTRA_SHORTS, true)
+
+        fun guessMime(url: String): String? = StreamProbe.guessMime(url)
+
+        fun subtitleMime(url: String): String {
+            val path = url.lowercase().substringBefore('?').substringBefore('#')
+            return when {
+                path.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
+                path.endsWith(".ass") || path.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+                path.endsWith(".ttml") || path.endsWith(".dfxp") || path.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
+                else -> MimeTypes.TEXT_VTT
+            }
+        }
+
+        /** Extensions pass human readable labels ("English", "Русский [CR]"); guess an ISO code for track selection. */
+        fun guessLanguage(label: String): String? {
+            val l = label.lowercase()
+            return when {
+                l.startsWith("ru") || "рус" in l || "russian" in l -> "ru"
+                l.startsWith("en") || "english" in l || "англ" in l -> "en"
+                l.startsWith("ja") || "japanese" in l || "япон" in l -> "ja"
+                l.startsWith("uk") || "ukrain" in l || "укр" in l -> "uk"
+                "spanish" in l || "español" in l -> "es"
+                "portugu" in l -> "pt"
+                "french" in l || "français" in l -> "fr"
+                "german" in l || "deutsch" in l -> "de"
+                "arabic" in l -> "ar"
+                "indonesia" in l -> "id"
+                "italian" in l -> "it"
+                else -> null
+            }
+        }
+
+        fun subtitleConfigs(tracks: List<eu.kanade.tachiyomi.animesource.model.Track>): List<MediaItem.SubtitleConfiguration> {
+            if (tracks.isEmpty()) return emptyList()
+            val languages = tracks.map { guessLanguage(it.lang) }
+            val default = languages.indexOf("ru").takeIf { it >= 0 } ?: languages.indexOf("en").takeIf { it >= 0 } ?: 0
+            return tracks.mapIndexed { i, track ->
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
+                    .setId("ext-sub-$i")
+                    .setMimeType(subtitleMime(track.url))
+                    .setLabel(track.lang.ifBlank { "Субтитры ${i + 1}" })
+                    .setLanguage(languages[i])
+                    .setSelectionFlags(if (i == default) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build()
+            }
+        }
+
+        private val DECODER_ERRORS = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED..PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED
+
+        /** Codes that name no cause: whatever went wrong is only in the exception behind them. */
+        private val UNEXPLAINED_ERRORS = setOf(
+            PlaybackException.ERROR_CODE_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK,
+        )
+
+        /** The answer of a server with an error code, when that is what failed. */
+        fun failedRequest(error: PlaybackException): HttpDataSource.InvalidResponseCodeException? =
+            generateSequence(error.cause) { it.cause }.firstNotNullOfOrNull { it as? HttpDataSource.InvalidResponseCodeException }
+
+        /** The track a decoder failed on, when the error is a decoder's. */
+        fun rendererFormat(error: PlaybackException): Format? =
+            (error as? ExoPlaybackException)?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }?.rendererFormat
+
+        /** «H.264 10-bit», «HEVC», «DTS»: the codec of a track as people know it. */
+        fun codecName(format: Format): String? {
+            val codecs = format.codecs.orEmpty().lowercase()
+            return when (format.sampleMimeType) {
+                MimeTypes.VIDEO_H264 -> when (codecs.removePrefix("avc1.").removePrefix("avc3.").take(2)) {
+                    "6e" -> "H.264 10-bit"
+                    "7a", "f4" -> "H.264 4:2:2/4:4:4"
+                    else -> "H.264"
+                }
+                MimeTypes.VIDEO_H265 -> if (Regex("""^(hvc1|hev1)\.2\.""").containsMatchIn(codecs)) "HEVC 10-bit" else "HEVC"
+                MimeTypes.VIDEO_AV1 -> "AV1"
+                MimeTypes.VIDEO_VP9 -> "VP9"
+                MimeTypes.AUDIO_AC3 -> "AC3"
+                MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "E-AC3"
+                MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_DTS_EXPRESS, MimeTypes.AUDIO_DTS_X -> "DTS"
+                MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+                MimeTypes.AUDIO_FLAC -> "FLAC"
+                MimeTypes.AUDIO_OPUS -> "Opus"
+                null -> null
+                else -> format.sampleMimeType?.substringAfter('/')?.uppercase()
+            }
+        }
+
+        internal fun playbackProblem(error: PlaybackException): PlaybackProblem {
+            failedRequest(error)?.let { return videoHttpProblem(it.responseCode) }
+            return when (error.errorCode) {
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> PlaybackProblem.VideoServerTimeout
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
+                    networkProblem(error.cause, PlaybackProblem.VideoServerTimeout) ?: PlaybackProblem.Network
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> PlaybackProblem.VideoServerUnavailable
+                PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE, in PARSING_ERRORS -> PlaybackProblem.VideoFormat
+                in DECODER_ERRORS -> {
+                    if (rendererFormat(error)?.sampleMimeType?.startsWith("audio/") == true) PlaybackProblem.AudioCodec
+                    else PlaybackProblem.VideoCodec
+                }
+                in PlaybackException.ERROR_CODE_DRM_UNSPECIFIED..PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED ->
+                    PlaybackProblem.ProtectedVideo
+                else -> networkProblem(error.cause, PlaybackProblem.VideoServerTimeout) ?: PlaybackProblem.Unknown
+            }
+        }
+
+        /** Diagnostic description for the journal; the error card does not show raw HTTP codes. */
+        fun describe(error: PlaybackException): String {
+            val response = failedRequest(error)?.let { "HTTP ${it.responseCode}: " }.orEmpty()
+            return response + playbackProblem(error).message
+        }
+    }
+}
+
+interface PlayerActions {
+    fun back()
+    fun next()
+    fun prev()
+    fun playEpisode(id: Long)
+    fun selectVideo(hoster: Int, video: Int)
+
+    /**
+     * Plays the first working one of [variants] (hoster and video indexes) and keeps the quality [pick];
+     * [byDub] — chosen in «Озвучка» (else in «Качество»).
+     */
+    fun selectVariants(variants: List<Pair<Int, Int>>, pick: QualityPick, byDub: Boolean) {}
+    fun loadHoster(hoster: Int)
+    fun loadAllHosters()
+    fun retry()
+    fun refreshLink() = retry()
+    fun openWebView(url: String)
+
+    /** Hands the current video to another installed player. */
+    fun openExternal() {}
+
+    /** A dub of the torrent in a file of its own chosen in «Аудиодорожка»: the video opens again with it. */
+    fun chooseExternalAudio(track: eu.kanade.tachiyomi.animesource.model.Track) {}
+
+    /** A track of the video itself chosen in «Аудиодорожка»: the next episodes start without a torrent dub. */
+    fun keepOwnAudio() {}
+
+    /** The opening (or the ending) starts right now: the AniSkip marks of this dub are moved to it. */
+    fun markSkip(ending: Boolean) {}
+
+    /** Drops the hand correction of the AniSkip marks for this dub. */
+    fun resetSkip() {}
+    fun enterPip()
+    val pipSupported: Boolean
+    fun setSubtitleScale(scale: Float)
+
+    /** Changes player settings from the player itself; they are kept for the next videos. */
+    fun editSettings(edit: (SettingsRepository) -> Unit) {}
+
+    /** Turns the picture upside down (the other landscape side) and keeps it there. */
+    fun rotate() {}
+
+    /** Window brightness in 0..1, or a negative value for the system default. */
+    var brightness: Float
+}

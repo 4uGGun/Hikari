@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: the cloud backup and the move to a new phone keep everything but the Shikimori login. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="shikimori_rip_account.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="shikimori_rip_account.xml" />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Sources (extensions and Sora modules) and their video hosts may be plain http, so http stays allowed for
+    them. The Shikimori sites carry the account login and are reached only over https: a stray http link to
+    them fails instead of sending the token in the clear.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">shikimori.rip</domain>
+        <domain includeSubdomains="false">shikimori.one</domain>
+        <domain includeSubdomains="false">shikimori.io</domain>
+    </domain-config>
+</network-security-config>

@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">Hikari</string>
+
+    <!-- Common actions -->
+    <string name="action_copy">Копировать</string>
+    <string name="action_share">Поделиться</string>
+    <string name="action_clear">Очистить</string>
+    <string name="action_cancel">Отмена</string>
+
+    <!-- Settings → Журнал -->
+    <string name="journal_title">Журнал</string>
+    <string name="journal_subtitle">Ошибки и события, новые сверху</string>
+    <string name="journal_copied">Журнал скопирован</string>
+    <string name="journal_copied_part">Скопированы последние записи — весь журнал отправьте кнопкой «Поделиться»</string>
+    <string name="journal_empty_title">Журнал пуст</string>
+    <string name="journal_empty_message">Здесь появятся ошибки установки расширений, загрузки видео и работы модулей.</string>
+    <string name="journal_clear_title">Очистить журнал?</string>
+    <string name="journal_clear_message">Записи будут удалены без возможности восстановления.</string>
+    <string name="journal_file_title">Журнал Hikari</string>
+    <string name="journal_send">Отправить журнал</string>
+
+    <!-- Widget «Продолжить просмотр» -->
+    <string name="widget_continue_name">Продолжить просмотр</string>
+    <string name="widget_continue_description">Последние тайтлы из истории: открыть страницу или сразу включить следующую серию</string>
+    <string name="widget_continue_header">Продолжить просмотр</string>
+    <string name="widget_continue_empty">Здесь появится то, что вы смотрите</string>
+    <string name="widget_continue_play">Включить следующую серию</string>
+    <string name="widget_sample_title">Ваше аниме</string>
+    <string name="widget_sample_line">Серия 5 · осталось 12 мин</string>
+</resources>

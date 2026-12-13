@@ -1,0 +1,44 @@
+diff --git a/server/settings/btsets.go b/server/settings/btsets.go
+--- a/server/settings/btsets.go
++++ b/server/settings/btsets.go
+@@ -44,9 +44,6 @@
+ 	// DLNA
+ 	EnableDLNA   bool
+ 	FriendlyName string
+ 
+-	// Rutor
+-	EnableRutorSearch bool
+-
+ 	// Torznab
+ 	EnableTorznabSearch bool
+@@ -190,4 +187,4 @@
+ 	//Proxy
+ 	sets.EnableProxy = false
+-	sets.ProxyHosts = []string{"*themoviedb.org", "*tmdb.org", "rutor.info"}
++	sets.ProxyHosts = []string{"*themoviedb.org", "*tmdb.org"}
+ }
+diff --git a/server/torr/utils/torrent.go b/server/torr/utils/torrent.go
+--- a/server/torr/utils/torrent.go
++++ b/server/torr/utils/torrent.go
+@@ -21,10 +21,8 @@
+ 	defTrackers   = []string{
+ 		"http://retracker.local/announce",
+-		"http://bt4.t-ru.org/ann?magnet",
+ 		"http://retracker.mgts.by:80/announce",
+ 		"http://tracker.city9x.com:2710/announce",
+ 		"http://tracker.electro-torrent.pl:80/announce",
+ 		"http://tracker.internetwarriors.net:1337/announce",
+ 		"http://tracker2.itzmx.com:6961/announce",
+-		"udp://opentor.org:2710",
+ 		"udp://public.popcorn-tracker.org:6969/announce",
+diff --git a/server/web/api/torrents.go b/server/web/api/torrents.go
+--- a/server/web/api/torrents.go
++++ b/server/web/api/torrents.go
+@@ -113,7 +113,6 @@
+ 
+ 		if tor.Title == "" {
+ 			tor.Title = torrSpec.DisplayName // prefer dn over name
+-			tor.Title = strings.ReplaceAll(tor.Title, "rutor.info", "")
+ 			tor.Title = strings.ReplaceAll(tor.Title, "_", " ")
+ 			tor.Title = strings.Trim(tor.Title, " ")
+ 			if tor.Title == "" {

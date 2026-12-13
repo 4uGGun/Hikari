@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 8–11 backup: everything but the Shikimori login (its tokens); after a restore one logs in again. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="shikimori_rip_account.xml" />
+</full-backup-content>

@@ -1,0 +1,12 @@
+<!-- The app mark (play button and sparkle) for the status bar. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="56" android:viewportHeight="56">
+    <group android:translateX="-34.25" android:translateY="-20.75">
+        <path android:fillColor="#FFFFFFFF" android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="7" android:strokeLineJoin="round"
+            android:pathData="M45,39 L69,54 L45,69 Z" />
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M74,25 Q75.4,32.6 83,34 Q75.4,35.4 74,43 Q72.6,35.4 65,34 Q72.6,32.6 74,25 Z" />
+    </group>
+</vector>

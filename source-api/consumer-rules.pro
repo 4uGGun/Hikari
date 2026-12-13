@@ -1,0 +1,2 @@
+-keep class eu.kanade.tachiyomi.** { public protected *; }
+-keep class tachiyomi.** { public protected *; }

@@ -86,7 +86,7 @@ class ShortsPagerTest {
         compose.onNodeWithText("Отменить").performClick()
         compose.runOnIdle { assertNull(state.value.downloading) }
         compose.runOnIdle { state.value = ModelState(selected = CaptionModel.SMALL, installed = setOf(CaptionModel.SMALL)) }
-        compose.onNodeWithText("на устройстве", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Точнее · на устройстве").assertIsDisplayed()
         compose.onNodeWithText("Без субтитров").assertIsDisplayed()
     }
 

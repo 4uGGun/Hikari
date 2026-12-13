@@ -94,7 +94,7 @@ internal data class ShortsSessionState(
         .filterNot { it in failed }.take(ShortsFeed.QUEUE_SIZE).toList()
 }
 
-// Reopening the last second would look like a second swipe as soon as playback resumes.
+// Resume near-finished clips from the beginning instead of showing just the last second.
 internal fun shortsResumePosition(positionMs: Long, durationMs: Long): Long =
     if (positionMs >= durationMs - 2_000L) 0L else positionMs.coerceAtLeast(0L)
 

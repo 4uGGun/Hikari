@@ -8,7 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -179,6 +179,7 @@ internal fun ShortsPlayerSurface(
 
 private val ShortsTopInset = 46.dp
 private val SeekHeight = 22.dp
+private const val EdgeHoldMs = 350L
 
 /** The viewport ends at the fixed settings bar and seek track. Each clip owns its actions. */
 @Composable
@@ -193,13 +194,15 @@ internal fun ShortsPager(
     onTogglePlayback: () -> Unit,
     onSeek: (Long) -> Unit,
     indices: List<Int> = feed.indices.toList(),
+    boostPlayer: Player? = null,
     video: @Composable BoxScope.(Int) -> Unit,
 ) {
     val page = pagerState.settledPage
     val loading = !clipReady || snapshot.buffering
     val bottomBarPadding = LocalBottomBarPadding.current
     val latestToggle by rememberUpdatedState(onTogglePlayback)
-    val canToggle by rememberUpdatedState(clipReady)
+    val canBoost = clipReady && snapshot.playWhenReady && !pagerState.isScrollInProgress
+    var boosting by remember { mutableStateOf(false) }
     var controlsVisible by remember(page) { mutableStateOf(false) }
 
     LaunchedEffect(page, snapshot.isPlaying, controlsVisible) {
@@ -217,13 +220,37 @@ internal fun ShortsPager(
             modifier = Modifier.fillMaxSize()
                 .padding(top = ShortsTopInset + 48.dp, bottom = bottomBarPadding + SeekHeight / 2)
                 .clipToBounds()
-                .pointerInput(page) {
-                    detectTapGestures { offset ->
-                        val centerTap = offset.x in (size.width * 0.22f)..(size.width * 0.78f) &&
-                            offset.y in (size.height * 0.12f)..(size.height * 0.82f)
-                        if (centerTap && canToggle && !pagerState.isScrollInProgress) {
-                            controlsVisible = true
-                            latestToggle()
+                .pointerInput(indices.getOrNull(page), boostPlayer, clipReady, canBoost) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        if (!clipReady || pagerState.isScrollInProgress) return@awaitEachGesture
+                        val center = (size.width * 0.22f)..(size.width * 0.78f)
+                        if (down.position.x in center) {
+                            val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+                            if (up.position.x in center && up.position.y in (size.height * 0.12f)..(size.height * 0.82f) &&
+                                !pagerState.isScrollInProgress
+                            ) {
+                                up.consume()
+                                controlsVisible = true
+                                latestToggle()
+                            }
+                            return@awaitEachGesture
+                        }
+                        if (!canBoost || boostPlayer == null) return@awaitEachGesture
+                        // Both release and a drag claimed by the pager cancel the hold.
+                        val ended = withTimeoutOrNull(EdgeHoldMs) {
+                            waitForUpOrCancellation()
+                            true
+                        }
+                        if (ended != null || pagerState.isScrollInProgress) return@awaitEachGesture
+                        val previous = boostPlayer.playbackParameters
+                        try {
+                            boostPlayer.setPlaybackSpeed(2f)
+                            boosting = true
+                            waitForUpOrCancellation()
+                        } finally {
+                            boosting = false
+                            boostPlayer.playbackParameters = previous
                         }
                     }
                 },
@@ -236,6 +263,15 @@ internal fun ShortsPager(
             }
         }
         ShortsTopBar(onSettingsClick)
+        if (boosting) {
+            Text(
+                "2×",
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = ShortsTopInset + 8.dp).zIndex(6f)
+                    .background(Color.White.copy(alpha = 0.18f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
+            )
+        }
         if (clipReady && controlsVisible && !pagerState.isScrollInProgress) {
             Box(
                 Modifier.align(Alignment.Center)

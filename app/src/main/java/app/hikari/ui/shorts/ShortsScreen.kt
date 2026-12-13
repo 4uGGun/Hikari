@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -26,7 +25,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,16 +36,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal fun reachedClipEnd(positionMs: Long, durationMs: Long): Boolean =
     durationMs > 0 && positionMs > 0 && positionMs >= durationMs - 500L
 
-/** A manual swipe takes priority over the end of the outgoing clip. */
-internal suspend fun PagerState.advanceAfterClip(index: Int) {
-    snapshotFlow { isScrollInProgress }.first { !it }
-    if (settledPage == index && index + 1 < pageCount) animateScrollToPage(index + 1)
+// The media source is clipped, so zero is the beginning of this excerpt.
+internal fun Player.replayCompletedClip(durationMs: Long): Boolean {
+    if (!reachedClipEnd(currentPosition, durationMs)) return false
+    seekTo(0L)
+    return true
 }
 
 @Composable
@@ -111,12 +109,9 @@ internal fun ShortsScreen(session: ShortsSession, onOpenAnime: (Long) -> Unit) {
                 val current = activeIndex() ?: return
                 if (!observed.playWhenReady || current in session.state.value.failed) return
                 val duration = session.state.value.prepared[current]?.clip?.durationMs ?: return
-                val completed = playedIndex == current && reachedClipEnd(observed.currentPosition, duration)
+                val played = playedIndex == current
                 playedIndex = null
-                if (completed) {
-                    val slot = pagerState.settledPage
-                    scope.launch { pagerState.advanceAfterClip(slot) }
-                } else {
+                if (!played || !observed.replayCompletedClip(duration)) {
                     session.markFailed(current)
                 }
             }
@@ -168,6 +163,7 @@ internal fun ShortsScreen(session: ShortsSession, onOpenAnime: (Long) -> Unit) {
         onOpenAnime = { onOpenAnime(it.libraryAnimeId) },
         onTogglePlayback = { session.setPlaying(!player.isPlaying) },
         onSeek = session::seekTo,
+        boostPlayer = player,
     ) { index ->
         ShortsPlayerSurface(
             player = players.forPage(index),

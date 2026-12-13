@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -19,6 +18,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ApplicationProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.click
@@ -36,8 +36,6 @@ import app.hikari.data.ShortsCaptionStyle
 import kotlinx.coroutines.flow.MutableStateFlow
 import app.hikari.player.ShortsEpisode
 import app.hikari.ui.player.PlaybackSnapshot
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertSame
@@ -59,7 +57,6 @@ class ShortsPagerTest {
         )
     }
     private lateinit var pager: PagerState
-    private lateinit var scope: CoroutineScope
     private val ready = mutableStateOf(true)
     private val failed = mutableStateOf(emptySet<Int>())
     private val snapshot = PlaybackSnapshot().apply { duration = 60_000 }
@@ -72,33 +69,36 @@ class ShortsPagerTest {
         compose.setContent {
             androidx.compose.foundation.layout.Column {
                 CaptionOptions(state.value, null) { model ->
-                    state.value = state.value.copy(downloading = model, percent = 45)
+                    state.value = if (model == null) ModelState(installed = state.value.installed)
+                        else state.value.copy(downloading = model, percent = 45)
                 }
             }
         }
-        compose.onNodeWithText("Tiny").performClick()
+        compose.onNodeWithText("Выкл.").assertIsSelected()
+        compose.onNodeWithText("Tiny").performClick().assertIsSelected()
         compose.onNodeWithText("Загрузка Tiny · 45%").assertIsDisplayed()
-        compose.onNodeWithText("Base").performClick()
+        compose.onNodeWithText("Base").performClick().assertIsSelected()
         compose.onNodeWithText("Загрузка Base · 45%").assertIsDisplayed()
         compose.onNodeWithText("488 МБ", substring = true).assertIsDisplayed()
-        compose.onNodeWithText("Small").performClick()
+        compose.onNodeWithText("Small").performClick().assertIsSelected()
         compose.onNodeWithText("Загрузка Small · 45%").assertIsDisplayed()
         compose.onNodeWithText("Отменить").performClick()
         compose.runOnIdle { assertNull(state.value.downloading) }
         compose.runOnIdle { state.value = ModelState(selected = CaptionModel.SMALL, installed = setOf(CaptionModel.SMALL)) }
-        compose.onNodeWithText("Точнее · на устройстве").assertIsDisplayed()
-        compose.onNodeWithText("Без субтитров").assertIsDisplayed()
+        compose.onNodeWithText("Скачано").assertIsDisplayed()
+        compose.onNodeWithText("Small").assertIsSelected()
+        compose.onNodeWithText("Выкл.").performClick().assertIsSelected()
     }
 
-    private fun showFeed() {
+    private fun showFeed(player: ExoPlayer? = null) {
         compose.setContent {
             val indices = ShortsSessionState(episodes = feed, failed = failed.value).visibleIndices()
             pager = rememberPagerState { indices.size }
-            scope = rememberCoroutineScope()
             ShortsPager(
                 pager, feed, snapshot, ready.value, indices = indices,
                 onSettingsClick = {}, onAddToLibrary = {}, onOpenAnime = { opened = it },
                 onTogglePlayback = { toggles++ }, onSeek = { sought = it },
+                boostPlayer = player,
             ) { Box(Modifier.fillMaxSize()) }
         }
     }
@@ -257,23 +257,81 @@ class ShortsPagerTest {
         assertEquals(0, toggles)
     }
 
-    @Test fun endingDuringManualSwipeDoesNotSkipAnotherEpisode() {
-        showFeed()
-        val initial = bounds(0)
-        compose.onRoot().performTouchInput {
-            down(Offset(centerX, height * 0.8f))
-            moveTo(Offset(centerX, height * 0.55f), 40)
-            moveTo(Offset(centerX, height * 0.21f), 80)
+    @Test fun completedClipLoopsUntilSwipedAndEarlyEndDoesNotLoop() {
+        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<TestApp>()).build()
+        try {
+            player.play()
+            showFeed(player)
+            compose.runOnIdle {
+                player.seekTo(800L)
+                assertTrue(!player.replayCompletedClip(60_000L))
+                repeat(2) {
+                    player.seekTo(60_000L)
+                    assertTrue(player.replayCompletedClip(60_000L))
+                    assertEquals(0L, player.currentPosition)
+                    assertTrue(player.playWhenReady)
+                }
+            }
+            compose.onNodeWithText("Аниме 0").assertIsDisplayed()
+            compose.onRoot().performTouchInput { swipeUp(startY = height * 0.8f, endY = height * 0.2f) }
+            compose.onNodeWithText("Аниме 1").assertIsDisplayed()
+        } finally {
+            compose.runOnIdle { player.release() }
         }
-        compose.runOnIdle {
-            assertTrue(pager.isScrollInProgress)
-            scope.launch { pager.advanceAfterClip(0) }
+    }
+
+    @Test fun eitherEdgeBoostsOnlyWhileHeldAndReleasesOnSwipe() {
+        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<TestApp>()).build()
+        try {
+            player.setPlaybackSpeed(1.25f)
+            snapshot.playWhenReady = true
+            showFeed(player)
+            fun speed() = compose.runOnIdle { player.playbackParameters.speed }
+            compose.onRoot().performTouchInput { click(Offset(width * 0.1f, centerY)) }
+            assertEquals(0, toggles)
+            for (edge in listOf(0.1f, 0.9f)) {
+                compose.onRoot().performTouchInput { down(Offset(width * edge, height * 0.72f)) }
+                compose.mainClock.advanceTimeBy(200)
+                assertEquals(1.25f, speed())
+                compose.mainClock.advanceTimeBy(200)
+                assertEquals(2f, speed())
+                compose.onNodeWithText("2×").assertIsDisplayed()
+                if (edge > 0.5f) {
+                    compose.onRoot().performTouchInput {
+                        moveTo(Offset(width * edge, height * 0.55f), 40)
+                        moveTo(Offset(width * edge, height * 0.15f), 80)
+                    }
+                    assertEquals(1.25f, speed())
+                }
+                compose.onRoot().performTouchInput { up() }
+                assertEquals(1.25f, speed())
+                compose.onNodeWithText("2×").assertDoesNotExist()
+            }
+            compose.onNodeWithText("Аниме 1").assertIsDisplayed()
+            assertEquals(0, toggles)
+        } finally {
+            compose.runOnIdle { player.release() }
         }
-        assertMoving(initial)
-        compose.onRoot().performTouchInput { up() }
-        assertEquals(initial, bounds(1))
-        compose.runOnIdle { scope.launch { pager.advanceAfterClip(1) } }
-        assertEquals(initial, bounds(2))
+    }
+
+    @Test fun pauseCancelsEdgeHoldAndDoesNotRestartItOnResume() {
+        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<TestApp>()).build()
+        try {
+            snapshot.playWhenReady = true
+            showFeed(player)
+            compose.onRoot().performTouchInput { down(Offset(width * 0.9f, centerY)) }
+            compose.mainClock.advanceTimeBy(400)
+            compose.onNodeWithText("2×").assertIsDisplayed()
+            compose.runOnIdle { snapshot.playWhenReady = false }
+            compose.onNodeWithText("2×").assertDoesNotExist()
+            compose.runOnIdle { snapshot.playWhenReady = true }
+            compose.mainClock.advanceTimeBy(400)
+            compose.runOnIdle { assertEquals(1f, player.playbackParameters.speed) }
+            compose.onRoot().performTouchInput { up() }
+            assertEquals(0, toggles)
+        } finally {
+            compose.runOnIdle { player.release() }
+        }
     }
 
     @Test fun preparedClipKeepsItsPlayerViewAndTextureThroughHandoff() {

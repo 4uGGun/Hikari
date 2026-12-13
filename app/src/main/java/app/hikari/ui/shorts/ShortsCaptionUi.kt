@@ -17,16 +17,14 @@ import app.hikari.data.DEFAULT_CAPTION_HEIGHT
 import kotlin.math.roundToInt
 import androidx.compose.material3.FilterChip
 import app.hikari.data.ShortsCaptionStyle
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,7 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -52,34 +49,30 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
+import app.hikari.ui.components.SegmentedTabs
 import kotlinx.coroutines.delay
 
 @Composable
 internal fun CaptionOptions(state: ModelState, error: String?, select: (CaptionModel?) -> Unit) {
     Text("Генерация субтитров", style = MaterialTheme.typography.titleSmall)
-    Text("Русская речь распознаётся на устройстве. Модель скачается при первом выборе. Small работает медленнее Base.",
+    Text("Модель скачается при первом выборе и будет распознавать русскую речь на устройстве. Tiny быстрее, Small точнее, но медленнее Base.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Column(Modifier.selectableGroup()) {
-        for (model in listOf(null) + CaptionModel.entries) {
-            val active = (state.downloading ?: state.selected) == model
-            Row(
-                Modifier.fillMaxWidth().selectable(active, role = Role.RadioButton) { select(model) }
-                    .padding(vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RadioButton(selected = active, onClick = null)
-                Text(model?.title ?: "Без субтитров", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                if (model != null) {
-                    val detail = when (model) {
-                        CaptionModel.TINY -> "Быстрее"
-                        CaptionModel.BASE -> "Баланс"
-                        CaptionModel.SMALL -> "Точнее"
-                    }
-                    val size = if (model in state.installed) "на устройстве" else "${(model.size + 500_000) / 1_000_000} МБ"
-                    Text("$detail · $size", style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+    val choices = remember { listOf(null) + CaptionModel.entries }
+    SegmentedTabs(
+        titles = choices.map { it?.title ?: "Выкл." },
+        selected = choices.indexOf(state.downloading ?: state.selected),
+        onSelect = { select(choices[it]) },
+        modifier = Modifier.padding(top = 12.dp).height(56.dp).selectableGroup(),
+    )
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
+        for (model in choices) {
+            val detail = when {
+                model == null -> ""
+                model in state.installed -> "Скачано"
+                else -> "${(model.size + 500_000) / 1_000_000} МБ"
             }
+            Text(detail, Modifier.weight(1f), textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     state.downloading?.let { model ->

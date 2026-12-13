@@ -3,7 +3,9 @@
 package app.hikari.ui.shorts
 
 import android.os.Looper
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -96,6 +98,29 @@ class ShortsPreloaderTest {
         waitFor { audio.isCompleted }
         val samples = runBlocking { audio.await() }
         assertTrue("samples = " + samples.size, samples.size in 191_000..192_000)
+    }
+
+    @Test fun playerReplaysTheSameClippedSourceTwice() {
+        val queue = ShortsPreloader(context, renderers)
+        val player = queue.buildPlayer(ExoPlayer.Builder(context, renderers))
+        try {
+            // Let ExoPlayer advance its own clock without requiring an audio output device.
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
+            assertTrue(queue.attach(player, 0, 0L) { ClippingMediaSource(stream(0), 4_000_000L, 5_000_000L) })
+            player.play()
+            repeat(2) {
+                waitFor { player.playbackState == Player.STATE_ENDED || player.playerError != null }
+                assertEquals(null, player.playerError)
+                assertEquals(1_000L, player.duration)
+                assertTrue(player.replayCompletedClip(1_000L))
+                assertEquals(0L, player.currentPosition)
+                assertTrue(player.playWhenReady)
+            }
+        } finally {
+            player.release()
+            queue.release()
+        }
     }
 
     @Test fun extractsDurationWithoutAPlayer() {

@@ -1,11 +1,16 @@
 package app.hikari.updates
 
 import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 class HikariReleaseTest {
@@ -24,6 +29,22 @@ class HikariReleaseTest {
             "Hikari-" to "debug-", "extra.txt" to "Hikari-1.22.0-43.apk")) {
             assertTrue(runCatching { parseRelease(json.replace(bad.first, bad.second), 41) }.isFailure)
         }
+    }
+
+    @Test fun githubResponsesAreNotAllConnectionErrors() {
+        fun check(status: Int, body: String = "") = latestRelease(OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals("https://api.github.com/repos/4uGGun/Hikari/releases/latest", chain.request().url.toString())
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(status)
+                .message("test").body(body.toResponseBody()).build()
+        }.build(), 41)
+        assertEquals(42L, check(200, json)?.code)
+        for (code in listOf(404, 403, 429, 503)) {
+            val error = assertThrows(ReleaseHttpException::class.java) { check(code) }
+            assertEquals(code, error.status)
+            assertNotEquals(releaseCheckMessage(IOException()), releaseCheckMessage(error))
+        }
+        val invalid = assertThrows(IllegalArgumentException::class.java) { check(200, "<html>") }
+        assertNotEquals(releaseCheckMessage(IOException()), releaseCheckMessage(invalid))
     }
 
     @Test fun onlySamePackageAndSignersCanUpdate() {

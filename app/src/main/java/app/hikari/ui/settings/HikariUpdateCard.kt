@@ -31,6 +31,7 @@ import app.hikari.ui.components.CardSurface
 import app.hikari.updates.HikariRelease
 import app.hikari.updates.PROJECT_URL
 import app.hikari.updates.latestRelease
+import app.hikari.updates.releaseCheckMessage
 import app.hikari.updates.save
 import app.hikari.updates.verify
 import kotlinx.coroutines.CancellationException
@@ -48,6 +49,7 @@ internal data class UpdateState(
     val release: HikariRelease? = null,
     val apk: File? = null,
     val checking: Boolean = false,
+    val checkFailed: Boolean = false,
     val percent: Int? = null,
 )
 
@@ -69,8 +71,8 @@ internal class HikariUpdateViewModel(private val app: Application) : AndroidView
                 else UpdateState("Доступна версия " + release.version + " · " + (release.bytes + 500_000) / 1_000_000 + " МБ", release)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                state.value = UpdateState("Не удалось проверить обновления. Проверь подключение к GitHub.")
+            } catch (e: Exception) {
+                state.value = UpdateState(releaseCheckMessage(e), checkFailed = true)
             }
         }
     }
@@ -152,6 +154,12 @@ internal fun HikariUpdateCard(vm: HikariUpdateViewModel = viewModel()) {
                 }) { Text("Установить обновление") }
                 release != null -> Button(onClick = { vm.download(release) }) { Text("Скачать обновление") }
                 else -> Button(onClick = vm::check) { Text("Проверить обновления") }
+            }
+            if (state.checkFailed) {
+                TextButton(onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, "$PROJECT_URL/releases".toUri())) }
+                        .onFailure { vm.state.value = state.copy(message = "Не удалось открыть страницу выпусков GitHub") }
+                }) { Text("Открыть выпуски на GitHub") }
             }
             TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, PROJECT_URL.toUri())) } }) {
                 Text("Исходный код и лицензия GPL 3.0")

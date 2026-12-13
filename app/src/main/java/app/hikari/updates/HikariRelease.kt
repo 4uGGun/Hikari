@@ -40,10 +40,22 @@ internal fun parseRelease(json: String, installed: Long): HikariRelease? {
     return HikariRelease(version, code, size, digest.substringAfter(':'))
 }
 
+internal class ReleaseHttpException(val status: Int) : IOException("GitHub HTTP $status")
+
+internal fun releaseCheckMessage(error: Exception): String = when (error) {
+    is ReleaseHttpException -> when (error.status) {
+        404 -> "На GitHub не найден стабильный выпуск Hikari. Попробуй позже."
+        403, 429 -> "GitHub ограничил доступ к обновлениям. Попробуй позже."
+        else -> "GitHub вернул ошибку HTTP ${error.status}. Попробуй позже."
+    }
+    is IOException -> "Не удалось подключиться к GitHub. Проверь интернет и повтори попытку."
+    else -> "Не удалось прочитать данные обновления. Проверь выпуск на GitHub."
+}
+
 internal fun latestRelease(client: OkHttpClient, installed: Long): HikariRelease? {
     val request = Request.Builder().url(LATEST).header("Accept", "application/vnd.github+json").build()
     return client.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) throw IOException("HTTP " + response.code)
+        if (!response.isSuccessful) throw ReleaseHttpException(response.code)
         parseRelease(response.body.string(), installed)
     }
 }

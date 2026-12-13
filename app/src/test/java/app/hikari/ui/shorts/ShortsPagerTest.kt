@@ -80,8 +80,13 @@ class ShortsPagerTest {
         compose.onNodeWithText("Загрузка Tiny · 45%").assertIsDisplayed()
         compose.onNodeWithText("Base").performClick()
         compose.onNodeWithText("Загрузка Base · 45%").assertIsDisplayed()
+        compose.onNodeWithText("488 МБ", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Small").performClick()
+        compose.onNodeWithText("Загрузка Small · 45%").assertIsDisplayed()
         compose.onNodeWithText("Отменить").performClick()
         compose.runOnIdle { assertNull(state.value.downloading) }
+        compose.runOnIdle { state.value = ModelState(selected = CaptionModel.SMALL, installed = setOf(CaptionModel.SMALL)) }
+        compose.onNodeWithText("на устройстве", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Без субтитров").assertIsDisplayed()
     }
 

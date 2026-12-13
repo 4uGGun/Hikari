@@ -23,17 +23,22 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], application = TestApp::class)
 class WhisperSmokeTest {
+    @get:Rule val folder = TemporaryFolder()
+
     @Test fun russianSpeechThroughClippedMediaAndNativeBridge() {
         val dir = File("../build/shorts-check")
         val pcm = File(dir, "phrase.pcm")
+        val available = CaptionModel.entries.filter { File(dir, it.fileName).isFile }
         assumeTrue(System.getProperty("java.library.path").orEmpty().split(File.pathSeparator).any {
             File(it, System.mapLibraryName("hikari_whisper")).isFile
-        } && pcm.isFile && CaptionModel.entries.all { File(dir, it.fileName).isFile })
+        } && pcm.isFile && available.isNotEmpty())
         val data = ByteBuffer.wrap(pcm.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
         val audio = ByteBuffer.allocate(44 + 20 * 32000).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray())
@@ -59,8 +64,12 @@ class WhisperSmokeTest {
             decoding.cancel()
         }
         val samples = runBlocking { decoding.await() }
-        for (model in CaptionModel.entries) {
-            val engine = WhisperNative.open(File(dir, model.fileName).absolutePath)
+        for (model in available) {
+            val file = File(folder.root, model.fileName)
+            File(dir, model.fileName).inputStream().use { input ->
+                runBlocking { installModel(input, file, model.size, model.sha256) {} }
+            }
+            val engine = WhisperNative.open(file.absolutePath)
             assertTrue(engine != 0L)
             try {
                 WhisperNative.cancel(engine)

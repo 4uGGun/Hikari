@@ -57,7 +57,7 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun CaptionOptions(state: ModelState, error: String?, select: (CaptionModel?) -> Unit) {
     Text("Генерация субтитров", style = MaterialTheme.typography.titleSmall)
-    Text("Распознавание русской озвучки на устройстве. При первом выборе модель скачается автоматически.",
+    Text("Русская речь распознаётся на устройстве. Модель скачается при первом выборе. Small работает медленнее Base.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Column(Modifier.selectableGroup()) {
         for (model in listOf(null) + CaptionModel.entries) {
@@ -70,7 +70,11 @@ internal fun CaptionOptions(state: ModelState, error: String?, select: (CaptionM
                 RadioButton(selected = active, onClick = null)
                 Text(model?.title ?: "Без субтитров", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
                 if (model != null) {
-                    val detail = if (model == CaptionModel.TINY) "Быстрее" else "Точнее"
+                    val detail = when (model) {
+                        CaptionModel.TINY -> "Быстрее"
+                        CaptionModel.BASE -> "Баланс"
+                        CaptionModel.SMALL -> "Точнее"
+                    }
                     val size = if (model in state.installed) "на устройстве" else "${(model.size + 500_000) / 1_000_000} МБ"
                     Text("$detail · $size", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)

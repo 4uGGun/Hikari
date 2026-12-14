@@ -85,6 +85,8 @@ data class Playback(
     /** The dub in a file of its own to switch to once the tracks are known, by the file it came from. */
     val selectAudioUrl: String? = null,
     val restrictedClient: OkHttpClient? = null,
+    val mix: IncluderMix? = null,
+    val resumePlaying: Boolean = true,
 )
 
 /** The next episode made ready in advance: its servers, their videos and the one to start with ([h], [v]). */
@@ -138,6 +140,8 @@ data class PlayerState(
     val errorRecovery: PlayerRecovery = PlayerRecovery.Retry,
     val torrentSource: Boolean = false,
     val awaitingTorrentChoice: Boolean = false,
+    val sourceName: String = "",
+    val includer: IncluderState = IncluderState(),
 ) {
     internal fun hasOtherVideos(): Boolean {
         if (hosters.any { it.videos == null && it.error == null }) return true
@@ -149,19 +153,17 @@ data class PlayerState(
 
     /** Marked parts of the video: the source's own marks, else the ones from AniSkip. */
     val chapters: List<TimeStamp>
-        get() = playback?.video?.timestamps?.takeIf { it.isNotEmpty() } ?: skipTimes
+        get() = (playback?.mix?.picture?.video ?: playback?.video)?.timestamps?.takeIf { it.isNotEmpty() } ?: skipTimes
 }
 
 /** The AniSkip marks of the video now playing, for the player settings where they can be corrected. */
 data class SkipInfo(
     /** The dub (server) they were placed for: a correction is kept per title and dub. */
     val dub: String,
-    val opening: SkipAlign.Part?,
     val ending: SkipAlign.Part?,
     /** The marks of this dub were moved by hand. */
     val manual: Boolean,
-    /** AniSkip knows the opening / the ending, even if its mark did not fit this video. */
-    val hasOpening: Boolean = opening != null,
+    /** AniSkip knows the ending, even if its mark did not fit this video. */
     val hasEnding: Boolean = ending != null,
 )
 
@@ -213,6 +215,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
 
     fun open(animeId: Long, episodeId: Long, shortsMode: Boolean = false) {
         if (opened == animeId to episodeId && this.shortsMode == shortsMode) return
+        if (opened?.first != animeId || shortsMode) rememberedPair = null
         this.shortsMode = shortsMode
         opened = animeId to episodeId
         loadJob?.cancel()
@@ -317,6 +320,8 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         resumeAtMs: Long? = null,
     ) {
         hosterJobs.values.forEach { it.cancel() }
+        searchJob?.cancel()
+        mixJob?.cancel()
         hosterJobs.clear()
         failed.clear()
         hosterList = emptyList()
@@ -348,6 +353,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
             qualityPick = _state.value.qualityPick,
             byDub = _state.value.byDub,
             torrentSource = (src as? HikariSource)?.usesTorrents == true,
+            sourceName = src?.name.orEmpty(),
         )
         if (src == null) {
             showProblem(PlaybackProblem.SourceMissing)
@@ -824,7 +830,14 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
         val mime = (probe as? StreamProbe.Result.Playable)?.mimeType
         Diag.i(TAG, "Запуск: «$hosterName» · ${video.videoTitle.ifBlank { "видео" }} (${mime ?: "тип определит плеер"})")
-        token++
+        val pb = Playback(
+            token = ++token, episodeId = ep.id, video = playable,
+            headers = headers.names().associateWith { name -> headers.values(name).joinToString(", ") },
+            startPositionMs = startMs, hosterIndex = h, videoIndex = v, mimeType = mime,
+            restrictedClient = (src as? HikariSource)?.mediaClient?.takeUnless { torrent },
+            selectAudioUrl = playable.audioTracks.lastOrNull { a -> externalAudio.any { it.url == a.url } }?.url,
+        )
+        val mix = if (rememberedPair != null && _state.value.playback == null) restorePair(pb) else null
         _state.update { s ->
             s.copy(
                 status = null,
@@ -839,18 +852,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
                         item
                     }
                 },
-                playback = Playback(
-                    token = token,
-                    episodeId = ep.id,
-                    video = playable,
-                    headers = headers.names().associateWith { name -> headers.values(name).joinToString(", ") },
-                    startPositionMs = startMs,
-                    hosterIndex = h,
-                    videoIndex = v,
-                    mimeType = mime,
-                    restrictedClient = (src as? HikariSource)?.mediaClient?.takeUnless { torrent },
-                    selectAudioUrl = playable.audioTracks.lastOrNull { a -> externalAudio.any { it.url == a.url } }?.url,
-                ),
+                playback = pb.copy(mix = mix),
             )
         }
         rememberVideo(h, video)
@@ -911,6 +913,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
      * new video being handed over and the player taking it; its word would close the torrent it is still reading.
      */
     fun streamReleased(token: Int) {
+        if (state.value.playback?.token == token && mixJob?.isActive != true) releaseExtraTorrents()
         val stale = handover.released(token)
         if (stale.isEmpty()) return
         c.scope.launch { stale.forEach { c.torrServer.drop(it) } }
@@ -920,12 +923,16 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     fun chooseExternalAudio(track: eu.kanade.tachiyomi.animesource.model.Track, positionMs: Long) {
         val s = _state.value
         val pb = s.playback ?: return
+        if (pb.mix?.audio?.choice?.original == false) return
+        mixJob?.cancel()
         rememberDub(track.lang)
         val own = pb.video.audioTracks.filter { a -> s.externalAudio.none { it.url == a.url } }
         Diag.i(TAG, "Внешняя озвучка: ${track.lang}")
         token++
+        val video = pb.video.copy(audioTracks = own + track)
+        val mix = pb.mix?.let { it.copy(audio = it.audio.copy(video = video)) }
         _state.update {
-            it.copy(playback = pb.copy(token = token, video = pb.video.copy(audioTracks = own + track), startPositionMs = positionMs, selectAudioUrl = track.url))
+            it.copy(status = null, playback = pb.copy(token = token, video = video, mix = mix, startPositionMs = positionMs, selectAudioUrl = track.url))
         }
     }
 
@@ -960,6 +967,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     /** A track of the video itself chosen: the next episodes start without a dub of their own file. */
     fun keepOwnAudio() {
         rememberDub(null)
+        _state.update { it.copy(playback = it.playback?.copy(selectAudioUrl = null)) }
     }
 
     /** Why the last torrent did not start. */
@@ -1044,7 +1052,172 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
     }
 
+    private var searchJob: Job? = null
+    private var mixJob: Job? = null
+    private var rememberedPair: IncluderPair? = null
+    private val extraTorrents = mutableSetOf<String>()
+
+    private suspend fun searchForPair(s: PlayerState, only: Set<Long>? = null) {
+        val entry = anime ?: return
+        val id = try {
+            withTimeoutOrNull(3000) { malIdOf(entry) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        searchIncluder(c, s, id, only) { options, failed ->
+            _state.update { current ->
+                if (current.episode?.id != s.episode?.id) return@update current
+                val old = current.includer
+                current.copy(includer = old.copy(
+                    options = (old.options + options).distinct(),
+                    failures = old.failures + if (failed) 1 else 0,
+                ))
+            }
+        }
+    }
+
+    fun findIncluder(refresh: Boolean) {
+        val s = _state.value
+        if (shortsMode || s.playback == null || (!refresh && (s.includer.searching || s.includer.searched))) return
+        loadAllHosters()
+        searchJob?.cancel()
+        _state.update { it.copy(includer = IncluderState(searching = true)) }
+        searchJob = viewModelScope.launch {
+            try {
+                searchForPair(s)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _messages.trySend("Не удалось проверить все источники")
+            }
+            _state.update { it.copy(includer = it.includer.copy(searching = false, searched = true)) }
+        }
+    }
+
+    private suspend fun mixStream(choice: IncluderChoice, pb: Playback): IncluderStream {
+        if (choice.original) return IncluderStream(choice, pb.video, pb.headers, pb.mimeType, pb.restrictedClient)
+        val src = c.sources.get(choice.sourceId) ?: throw SourceMissingException(choice.sourceId)
+        val resolved = (resolve(src, choice.video.copy(), choice.host) as? ResolvedVideo.Ready)?.video
+            ?: error("Видео недоступно")
+        if (TorrServerClient.isTorrent(resolved.videoUrl)) {
+            if (!holdsTorrServer) {
+                holdsTorrServer = true
+                c.torrServer.acquire()
+            }
+            val meta = TorrentMeta.parse(resolved.videoTitle, resolved.videoUrl)
+            val pkg = (src as? HikariSource)?.takeIf { it.usesTorrents }
+            val index: (suspend (List<TorrServerFile>) -> Int?)? = if (pkg == null) null else { files ->
+                pkg.selectTorrentFile(resolved, files)
+            }
+            val stream = withTimeout(TORRENT_TIMEOUT_MS) {
+                c.torrServer.stream(resolved.videoUrl, state.value.animeTitle, meta.file, meta.serverIndex, index, openedTorrent)
+            }
+            stream.hash?.let { extraTorrents.add(it) }
+            return IncluderStream(choice, resolved.copy(videoUrl = stream.url, subtitleTracks = stream.subtitles),
+                emptyMap(), StreamProbe.guessMime(stream.url), null, stream.hash)
+        }
+        val headers = VideoResolver.headersFor(src, resolved)
+        val probe = StreamProbe.probe(videoClient(src), resolved.videoUrl, headers)
+        check(probe is StreamProbe.Result.Playable)
+        return IncluderStream(choice, resolved, headers.names().associateWith { headers.values(it).joinToString(", ") },
+            probe.mimeType, (src as? HikariSource)?.mediaClient)
+    }
+
+    private suspend fun preparePair(pair: IncluderPair, pb: Playback): IncluderMix? = try {
+        val audio = mixStream(pair.audio, pb)
+        val picture = if (pair.audio == pair.picture) audio else mixStream(pair.picture, pb)
+        IncluderMix(audio, picture, pair.remember)
+    } catch (_: TimeoutCancellationException) {
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun restorePair(pb: Playback): IncluderMix? {
+        val pair = rememberedPair ?: return null
+        val s = _state.value.copy(playback = pb)
+        val other = setOf(pair.audio.sourceId, pair.picture.sourceId) - s.sourceId
+        _state.update { it.copy(status = "Инклудер · ищем серию…") }
+        val restored = try {
+            withTimeoutOrNull(25_000) {
+                loadAllHosters()
+                if (other.isNotEmpty()) searchForPair(s, other)
+                if (pair.audio.sourceId == s.sourceId || pair.picture.sourceId == s.sourceId) {
+                    withTimeoutOrNull(4_000) {
+                        state.first { candidate ->
+                            val local = candidate.copy(playback = pb).localChoices()
+                            candidate.hosters.none { it.loading } ||
+                                ((pair.audio.sourceId != s.sourceId || local.restore(pair.audio, true) != null) &&
+                                    (pair.picture.sourceId != s.sourceId || local.restore(pair.picture, false) != null))
+                        }
+                    }
+                }
+                val now = _state.value.copy(playback = pb)
+                val pool = now.localChoices() + now.includer.options
+                val a = pool.restore(pair.audio, true) ?: return@withTimeoutOrNull null
+                val v = pool.restore(pair.picture, false) ?: return@withTimeoutOrNull null
+                preparePair(IncluderPair(a, v, true), pb)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (restored == null) _messages.trySend("Инклудер не нашёл пару для этой серии. Включили исходное видео")
+        return restored
+    }
+
+    fun applyIncluder(pair: IncluderPair?, position: () -> Pair<Long, Boolean>) {
+        val s = _state.value
+        val pb = s.playback ?: return
+        if (shortsMode || s.status != null) return
+        mixJob?.cancel()
+        mixJob = viewModelScope.launch {
+            _state.update { it.copy(status = "Инклудер · подключаем потоки…") }
+            val next = pair?.let { preparePair(it, pb) }
+            if (_state.value.playback?.token != pb.token) return@launch
+            if (pair != null && next == null) {
+                _state.update { it.copy(status = null) }
+                _messages.trySend("Не удалось подключить поток. Попробуйте другой источник")
+                releaseExtraTorrents()
+                return@launch
+            }
+            rememberedPair = pair?.takeIf { it.remember }
+            val (ms, playing) = position()
+            switchMix(pb, next, ms, playing)
+        }
+    }
+
+    private fun switchMix(pb: Playback, next: IncluderMix?, ms: Long, playing: Boolean) {
+        token++
+        _state.update { it.copy(status = null, error = null, playback = pb.copy(
+            token = token, mix = next, startPositionMs = ms.coerceAtLeast(0), resumePlaying = playing,
+        )) }
+    }
+
+    fun includerFailed(failedToken: Int, ms: Long, playing: Boolean) {
+        val pb = _state.value.playback ?: return
+        if (pb.token != failedToken || pb.mix == null) return
+        mixJob?.cancel()
+        _messages.trySend("Не удалось совместить дорожки. Включили исходное видео")
+        switchMix(pb, null, ms, playing)
+    }
+
+    private fun releaseExtraTorrents() {
+        val mix = state.value.playback?.mix
+        val active = setOfNotNull(mix?.audio?.torrentHash, mix?.picture?.torrentHash, openedTorrent)
+        for (hash in extraTorrents - active) {
+            extraTorrents.remove(hash)
+            c.scope.launch { c.torrServer.drop(hash) }
+        }
+    }
+
     override fun onCleared() {
+        extraTorrents.forEach { hash -> c.scope.launch { c.torrServer.drop(hash) } }
         if (holdsTorrServer) c.torrServer.release()
         super.onCleared()
     }
@@ -1061,11 +1234,17 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         val s = _state.value
         val usable = variants.filter { (h, v) -> s.hosters.getOrNull(h)?.videos?.getOrNull(v) != null }
         if (usable.isEmpty()) return
+        mixJob?.cancel()
+        if (s.playback != null) rememberedPair = null
         _state.update { it.copy(qualityPick = pick, byDub = byDub, awaitingTorrentChoice = false) }
         // Another dub or quality: the next episode is looked for again, with this one.
         forgetPreload()
         val current = s.playback
-        if (current != null && (current.hosterIndex to current.videoIndex) in usable && s.error == null) return
+        if (current != null && (current.hosterIndex to current.videoIndex) in usable && s.error == null) {
+            if (current.mix != null) switchMix(current, null, positionMs, true)
+            else _state.update { it.copy(status = null) }
+            return
+        }
         autoSelected = false
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -1194,7 +1373,8 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
         if (!c.settings.current.aniSkip) return
         // The source marked them itself; another of its dubs may not, then AniSkip is asked.
-        if (_state.value.playback?.video?.timestamps?.isNotEmpty() == true) return
+        val playback = _state.value.playback
+        if ((playback?.mix?.picture?.video ?: playback?.video)?.timestamps?.isNotEmpty() == true) return
         skipLookup = ep.id
         val number = ep.episodeNumber
         if (number < 1f || number % 1f != 0f) return
@@ -1230,10 +1410,8 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         val placed = SkipAlign.align(skipMarks, lengthSec, shift)
         val info = SkipInfo(
             dub = dub,
-            opening = placed.opening,
             ending = placed.ending,
             manual = !shift.isEmpty,
-            hasOpening = skipMarks.any { SkipAlign.isOpening(it.type) },
             hasEnding = skipMarks.any { it.type == ChapterType.Ending },
         )
         Diag.i(
@@ -1245,25 +1423,20 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         _state.update { st -> if (st.playback?.token == pb.token) st.copy(skipTimes = placed.stamps, skip = info) else st }
     }
 
-    /**
-     * The opening (with [ending] — the ending) of the video now playing starts at [positionMs]: the marks of this
-     * dub are moved to it, for every episode of the title.
-     */
-    fun markSkipStart(ending: Boolean, positionMs: Long) {
+    fun markEnding(positionMs: Long) {
         val s = _state.value
         val info = s.skip ?: return
-        val part = (if (ending) info.ending else info.opening)
-            ?: SkipAlign.nearest(skipMarks, skipLengthMs / 1000.0, ending)
+        val part = info.ending
+            ?: SkipAlign.nearest(skipMarks, skipLengthMs / 1000.0, ending = true)
             ?: return
         val at = positionMs / 1000.0
         val old = c.skipShifts.get(s.animeId, info.dub)
-        val shift = if (ending) old.copy(tail = SkipAlign.tailFor(part, at)) else old.copy(lead = SkipAlign.leadFor(part, at))
+        val shift = old.copy(tail = SkipAlign.tailFor(part, at))
         c.skipShifts.set(s.animeId, info.dub, shift)
         skipPlacedFor = null
         placeSkipMarks()
-        val moved = if (ending) part.delta - (shift.tail ?: 0.0) else shift.lead ?: 0.0
-        val what = if (ending) "Эндинг" else "Опенинг"
-        _messages.trySend(what + " " + signedSeconds(moved) + " к AniSkip — запомнили для «" + info.dub + "»")
+        val moved = part.delta - (shift.tail ?: 0.0)
+        _messages.trySend("Эндинг " + signedSeconds(moved) + " к AniSkip — запомнили для «" + info.dub + "»")
     }
 
     /** Forgets the hand correction of this dub: the marks are placed by the video's length again. */

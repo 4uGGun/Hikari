@@ -259,25 +259,15 @@ internal fun LazyListScope.playerSettings(
             onChange = { v -> actions.editSettings { it.setAutoSkipEnding(v) } },
         )
     }
-    if (settings.aniSkip && skip != null && (skip.hasOpening || skip.hasEnding || skip.manual)) {
+    if (settings.aniSkip && skip != null && (skip.hasEnding || skip.manual)) {
         item(key = "s_skip_marks") { SettingsSection("Метки AniSkip · " + skip.dub.ifBlank { "эта озвучка" }) }
-        if (skip.hasOpening) {
-            item(key = "s_skip_op") {
-                NavSetting(
-                    title = "Опенинг начинается сейчас",
-                    subtitle = skipPartText(skip.opening) + ". Если пропуск мимо — поставьте видео на первый кадр опенинга и нажмите: сдвиг запомнится для этой озвучки во всех сериях",
-                    icon = Icons.Rounded.Flag,
-                    onClick = { actions.markSkip(ending = false) },
-                )
-            }
-        }
         if (skip.hasEnding) {
             item(key = "s_skip_ed") {
                 NavSetting(
                     title = "Эндинг начинается сейчас",
                     subtitle = skipPartText(skip.ending) + ". Нужно, если у озвучки свои титры или баннер в конце",
                     icon = Icons.Rounded.Flag,
-                    onClick = { actions.markSkip(ending = true) },
+                    onClick = actions::markEnding,
                 )
             }
         }

@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Hd
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Pause
@@ -134,6 +135,7 @@ private val BarBackground = Color(0xE6101219)
 
 internal fun PlayerControl.icon(): ImageVector = when (this) {
     PlayerControl.Quality -> Icons.Rounded.Hd
+    PlayerControl.Includer -> Icons.Rounded.Link
     PlayerControl.Dub -> Icons.Rounded.RecordVoiceOver
     PlayerControl.Audio -> Icons.Rounded.Audiotrack
     PlayerControl.Subtitles -> Icons.Rounded.Subtitles

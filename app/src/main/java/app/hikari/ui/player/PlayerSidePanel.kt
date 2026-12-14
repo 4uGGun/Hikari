@@ -188,6 +188,7 @@ internal fun PanelContent(
         PlayerPanel.Quality -> {
             LaunchedEffect(Unit) { actions.loadAllHosters() }
             SidePanel(if (state.torrentSource) "Раздачи" else panel.title, onClose) {
+                includerLink(env, onOpen)
                 if (state.hosters.isEmpty()) {
                     item { PanelHint(if (state.status != null) "Источник ещё ищет видео…" else "Видео не найдены") }
                 }
@@ -238,7 +239,7 @@ internal fun PanelContent(
                         }
                     }
                 }
-                if (state.playback != null) {
+                if (state.playback != null && state.playback.mix == null) {
                     item(key = "external") {
                         Spacer(Modifier.height(10.dp))
                         OptionRow(
@@ -254,6 +255,7 @@ internal fun PanelContent(
                 }
             }
         }
+        PlayerPanel.Includer -> IncluderPanel(state, actions, onClose)
         PlayerPanel.QualityPick -> QualityPickPanel(env, actions, onClose, onOpen)
         PlayerPanel.Dub -> DubPanel(env, actions, onClose, onOpen)
         PlayerPanel.Subtitles -> {
@@ -280,8 +282,8 @@ internal fun PanelContent(
             val groups = snapshot.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
             // Tracks that came in a file of their own (the dubs of a torrent, an extension's tracks) carry the mark
             // ExternalAudioSource put on them and name themselves; the rest are the video's own.
-            val merged = state.playback?.video?.audioTracks.orEmpty()
-            val dubs = state.externalAudio
+            val merged = (state.playback?.mix?.audio?.video ?: state.playback?.video)?.audioTracks.orEmpty()
+            val dubs = if (state.playback?.mix?.audio?.choice?.original == false) emptyList() else state.externalAudio
             // The video's own tracks. While it opens again with another dub they are not known for a moment: the ones it
             // had stay listed (to be chosen once it is open), not to vanish and come back.
             val own = groups.filter { it.getTrackFormat(0).externalAudio == null }

@@ -200,7 +200,7 @@ internal class ControlEnv(
 
     /** The text of «Качество» when the source has several dubs: «1080p». */
     val qualityText: String
-        get() = playing?.let { VideoChoices.qualityLabel(it.height) } ?: "Качество"
+        get() = state.playback?.mix?.picture?.choice?.quality ?: playing?.let { VideoChoices.qualityLabel(it.height) } ?: "Качество"
 
     /** The opening, ending or recap playing now, if the source or AniSkip marked it. */
     val chapter: TimeStamp?
@@ -210,21 +210,22 @@ internal class ControlEnv(
     fun available(control: PlayerControl): Boolean {
         if (shortsMode && control in setOf(
                 PlayerControl.Prev, PlayerControl.Next, PlayerControl.NextLabeled, PlayerControl.Episodes,
-                PlayerControl.External, PlayerControl.Pip, PlayerControl.Rotate, PlayerControl.Skip,
+                PlayerControl.External, PlayerControl.Pip, PlayerControl.Rotate, PlayerControl.Skip, PlayerControl.Includer,
             )
         ) return false
         return when (control) {
         PlayerControl.Quality -> state.hosters.isNotEmpty()
+        PlayerControl.Includer -> state.playback != null
         // A torrent has no dubs: its slot is the audio track of the release that plays.
-        PlayerControl.Dub -> if (state.torrentSource) state.playback != null else choices.multiDub
+        PlayerControl.Dub -> state.playback?.mix != null || if (state.torrentSource) state.playback != null else choices.multiDub
         // The torrent's dubs in files of their own count before they are loaded.
-        PlayerControl.Audio -> !state.torrentSource &&
+        PlayerControl.Audio -> (!state.torrentSource || state.playback?.mix != null) &&
             (snapshot.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.sumOf { it.length } > 1 || state.externalAudio.isNotEmpty())
         PlayerControl.Pip -> actions.pipSupported
         PlayerControl.Time -> state.playback != null && snapshot.duration > 0
         PlayerControl.Episodes -> state.playlist.size > 1
         PlayerControl.NextLabeled -> state.hasNext
-        PlayerControl.External -> state.playback != null
+        PlayerControl.External -> state.playback != null && state.playback.mix == null
         else -> true
         }
     }
@@ -233,8 +234,17 @@ internal class ControlEnv(
     fun perform(control: PlayerControl) {
         val step = settings.seekStepSec.coerceAtLeast(1) * 1000L
         when (control) {
-            PlayerControl.Quality -> onPanel(if (choices.multiDub) PlayerPanel.QualityPick else PlayerPanel.Quality)
-            PlayerControl.Dub -> onPanel(if (state.torrentSource) PlayerPanel.Audio else PlayerPanel.Dub)
+            PlayerControl.Includer -> onPanel(PlayerPanel.Includer)
+            PlayerControl.Quality -> onPanel(when {
+                state.playback?.mix != null -> PlayerPanel.Includer
+                choices.multiDub -> PlayerPanel.QualityPick
+                else -> PlayerPanel.Quality
+            })
+            PlayerControl.Dub -> onPanel(when {
+                state.playback?.mix != null -> PlayerPanel.Includer
+                state.torrentSource -> PlayerPanel.Audio
+                else -> PlayerPanel.Dub
+            })
             PlayerControl.Audio -> onPanel(PlayerPanel.Audio)
             PlayerControl.Subtitles -> onPanel(PlayerPanel.Subtitles)
             PlayerControl.Speed -> onPanel(PlayerPanel.Speed)
@@ -263,8 +273,9 @@ internal class ControlEnv(
 
     /** What the button shows right now, for the «Ещё» menu. */
     fun value(control: PlayerControl): String? = when (control) {
-        PlayerControl.Quality -> if (choices.multiDub) qualityText else state.playback?.video?.videoTitle?.takeIf { it.isNotBlank() }
-        PlayerControl.Dub -> if (state.torrentSource) "Аудиодорожка" else playing?.dub
+        PlayerControl.Includer -> state.playback?.mix?.summary ?: "Видео и озвучка из разных источников"
+        PlayerControl.Quality -> if (choices.multiDub || state.playback?.mix != null) qualityText else state.playback?.video?.videoTitle?.takeIf { it.isNotBlank() }
+        PlayerControl.Dub -> state.playback?.mix?.audio?.choice?.label ?: if (state.torrentSource) "Аудиодорожка" else playing?.dub
         PlayerControl.Speed -> speedText(snapshot.speed)
         PlayerControl.Rewind -> "На ${settings.seekStepSec} с назад"
         PlayerControl.Forward -> "На ${settings.seekStepSec} с вперёд"
@@ -458,12 +469,15 @@ private fun ControlItem(env: ControlEnv, control: PlayerControl, center: Boolean
             val video = state.playback?.video
             GlassChip(
                 // Several dubs: this button is only the quality, «Озвучка» is next to it.
-                text = if (env.choices.multiDub) env.qualityText else video?.videoTitle?.takeIf { it.isNotBlank() }?.let { shorten(it, 18) } ?: "Видео",
+                text = if (env.choices.multiDub || state.playback?.mix != null) env.qualityText else video?.videoTitle?.takeIf { it.isNotBlank() }?.let { shorten(it, 18) } ?: "Видео",
                 icon = Icons.Rounded.Hd,
                 onClick = { env.perform(PlayerControl.Quality) },
             )
         }
-        PlayerControl.Dub -> if (state.torrentSource) {
+        PlayerControl.Includer -> GlassChip(control.title, control.icon()) { env.perform(control) }
+        PlayerControl.Dub -> if (state.playback?.mix != null) {
+            GlassChip(shorten(state.playback.mix.audio.choice.label, 16), Icons.Rounded.RecordVoiceOver) { env.perform(control) }
+        } else if (state.torrentSource) {
             GlassChip(text = "Аудиодорожка", icon = Icons.Rounded.Audiotrack, onClick = { env.onPanel(PlayerPanel.Audio) })
         } else {
             GlassChip(

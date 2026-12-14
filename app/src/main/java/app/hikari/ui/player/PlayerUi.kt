@@ -240,6 +240,7 @@ enum class PlayerPanel(val title: String) {
 
     /** Several dubs: the dubs, only the ones in the chosen quality. */
     Dub("Озвучка"),
+    Includer("Инклудер"),
     Subtitles("Субтитры"),
     Audio("Аудиодорожки"),
     Speed("Скорость"),

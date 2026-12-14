@@ -68,6 +68,7 @@ internal fun QualityPickPanel(
     }
 
     SidePanel(PlayerPanel.QualityPick.title, onClose) {
+        includerLink(env, onOpen)
         item(key = "for") {
             PanelHint(if (ofDub != null) "Все качества озвучки «${ofDub.name}»" else "Все качества серии — после выбора в «Озвучке» останутся озвучки с этим качеством")
         }
@@ -111,7 +112,7 @@ internal fun QualityPickPanel(
             )
             AllVideosLink(onOpen)
         }
-        if (state.playback != null) {
+        if (state.playback != null && state.playback.mix == null) {
             item(key = "external") {
                 OptionRow(
                     title = "Открыть в другом плеере",
@@ -155,6 +156,7 @@ internal fun DubPanel(
     }
 
     SidePanel(PlayerPanel.Dub.title, onClose) {
+        includerLink(env, onOpen)
         if (only != null) {
             val quality = VideoChoices.qualityLabel(only)
             item(key = "only") {

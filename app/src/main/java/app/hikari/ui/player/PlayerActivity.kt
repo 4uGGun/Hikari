@@ -61,6 +61,7 @@ import app.hikari.util.Diag
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.ClippingMediaSource
 import app.hikari.R
 import app.hikari.player.ExternalAudio
@@ -93,7 +94,8 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var renderers: HikariRenderersFactory
 
     /** The playback whose chosen torrent dub was switched to. */
-    private var externalAudioFor = -1
+    private var selectedAudioFor = -1
+    private var previousAudio: Format? = null
     private var triedAsHls = false
     private var videoAspect: Rational? = null
     private var shortsMode by mutableStateOf(false)
@@ -237,6 +239,10 @@ class PlayerActivity : ComponentActivity() {
             vm.loadHoster(hoster, force = true)
         }
         override fun loadAllHosters() = vm.loadAllHosters()
+        override fun findIncluder(refresh: Boolean) = vm.findIncluder(refresh)
+        override fun applyIncluder(pair: IncluderPair?) {
+            vm.applyIncluder(pair) { player.currentPosition.coerceAtLeast(0) to player.playWhenReady }
+        }
         override fun retry() = vm.retry(player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0))
         override fun refreshLink() = vm.retry(
             player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0), refreshLink = true,
@@ -253,7 +259,7 @@ class PlayerActivity : ComponentActivity() {
         override fun openExternal() {
             val s = vm.state.value
             val pb = s.playback ?: return
-            if (pb.restrictedClient != null) {
+            if (pb.mix != null || pb.restrictedClient != null) {
                 Toast.makeText(this@PlayerActivity, "Этот источник воспроизводится только в Hikari", Toast.LENGTH_SHORT).show()
                 return
             }
@@ -276,7 +282,7 @@ class PlayerActivity : ComponentActivity() {
         override fun enterPip() {
             enterPipIfPossible()
         }
-        override fun markSkip(ending: Boolean) = vm.markSkipStart(ending, player.currentPosition)
+        override fun markEnding() = vm.markEnding(player.currentPosition)
         override fun resetSkip() = vm.resetSkipShift()
         override val pipSupported: Boolean
             get() = Build.VERSION.SDK_INT >= 26 && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -299,19 +305,16 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private val listener = object : Player.Listener {
-        // A dub of the torrent chosen in «Аудиодорожка» names its own tracks: it is switched to once the tracks
-        // are known, found by the file it came from.
+        // MergingMediaSource changes group IDs. Reapply the selected track once, then allow manual changes.
         override fun onTracksChanged(tracks: Tracks) {
             val pb = current ?: return
-            val wanted = pb.selectAudioUrl ?: return
-            if (externalAudioFor == pb.token) return
-            val group = tracks.groups.firstOrNull {
-                it.type == C.TRACK_TYPE_AUDIO && it.isSupported && it.getTrackFormat(0).externalAudio?.url == wanted
-            } ?: return
-            externalAudioFor = pb.token
+            if (selectedAudioFor == pb.token) return
+            val wanted = pb.selectAudioUrl?.takeIf { pb.mix?.audio?.choice?.original != false }
+            val selection = tracks.audioOverride(previousAudio, wanted) ?: return
+            selectedAudioFor = pb.token
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, 0))
+                .setOverrideForType(selection)
                 .build()
         }
 
@@ -337,6 +340,11 @@ class PlayerActivity : ComponentActivity() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY) {
+                val pb = current
+                if (pb?.mix != null && !player.currentTracks.hasIncluderTracks()) {
+                    vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady)
+                    return
+                }
                 if (shortsMode) {
                     prepareShortClipWhenReady()
                     return
@@ -390,7 +398,7 @@ class PlayerActivity : ComponentActivity() {
                 val size = e.headerFields.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }?.value?.firstOrNull()
                     ?.substringAfterLast('/')?.takeIf { it != "*" }
                 Diag.w("Player", "Ответ ${e.responseCode} ($what): ${Uri.parse(url).lastPathSegment ?: url} с байта ${e.dataSpec.position}" + (size?.let { ", размер $it" } ?: ""))
-                if (what != "видео") {
+                if (what != "видео" && pb.mix == null) {
                     vm.withoutBrokenTrack(url, player.currentPosition.coerceAtLeast(pb.startPositionMs))
                     return
                 }
@@ -407,7 +415,9 @@ class PlayerActivity : ComponentActivity() {
                 return
             }
             val parsing = error.errorCode in PARSING_ERRORS
-            if (parsing && !triedAsHls && (pb.mimeType ?: guessMime(pb.video.videoUrl)) == null) {
+            val unknownType = pb.mix?.let { it.audio.mime == null || it.picture.mime == null }
+                ?: ((pb.mimeType ?: guessMime(pb.video.videoUrl)) == null)
+            if (parsing && !triedAsHls && unknownType) {
                 prepare(pb.copy(startPositionMs = player.currentPosition), asHls = true)
                 return
             }
@@ -420,7 +430,8 @@ class PlayerActivity : ComponentActivity() {
                 nextShort(failed = true)
                 return
             }
-            vm.onPlaybackError(playbackProblem(error), player.currentPosition.coerceAtLeast(pb.startPositionMs))
+            if (pb.mix != null) vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady)
+            else vm.onPlaybackError(playbackProblem(error), player.currentPosition.coerceAtLeast(pb.startPositionMs))
         }
     }
 
@@ -440,27 +451,58 @@ class PlayerActivity : ComponentActivity() {
 
     private fun prepare(pb: Playback, asHls: Boolean, clip: ShortsClip? = null) {
         // Another video: the phone's decoders are tried first again (not when only its audio changed).
-        if (pb.video.videoUrl != current?.video?.videoUrl) renderers.softwareVideo = emptySet()
+        if ((pb.mix?.picture?.video ?: pb.video).videoUrl != (current?.mix?.picture?.video ?: current?.video)?.videoUrl) renderers.softwareVideo = emptySet()
+        val old = current
+        previousAudio = if (old != null && old.episodeId == pb.episodeId && (old.mix != null || pb.mix != null) &&
+            (old.mix?.audio?.video ?: old.video).videoUrl == (pb.mix?.audio?.video ?: pb.video).videoUrl &&
+            old.selectAudioUrl == pb.selectAudioUrl) player.currentTracks.selectedAudioFormat() else null
         current = pb
         triedAsHls = asHls
-        val video = pb.video
-        val client = pb.restrictedClient ?: if (TorrServerClient.streamTarget(video.videoUrl) != null) {
+        val mix = pb.mix
+        var source = if (mix == null) {
+            mediaSource(pb.video, pb.headers, pb.restrictedClient, pb.mimeType, asHls)
+        } else if (mix.audio === mix.picture) {
+            val stream = mix.picture
+            mediaSource(stream.video, stream.headers, stream.client, stream.mime, asHls && stream.mime == null)
+        } else {
+            val picture = mix.picture
+            val audio = mix.audio
+            includerSource(
+                mediaSource(picture.video, picture.headers, picture.client, picture.mime, asHls && picture.mime == null, includeAudio = false),
+                mediaSource(audio.video, audio.headers, audio.client, audio.mime, asHls && audio.mime == null, includeText = false),
+            )
+        }
+        val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
+        if (activeClip != null) source = ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
+        player.setMediaSource(
+            source,
+            if (activeClip != null) pb.startPositionMs.coerceIn(0, activeClip.durationMs) else pb.startPositionMs.coerceAtLeast(0),
+        )
+        player.prepare()
+        player.playWhenReady = if (shortsMode) activeClip != null else pb.resumePlaying
+    }
+
+    private fun mediaSource(
+        video: eu.kanade.tachiyomi.animesource.model.Video, headers: Map<String, String>, restricted: okhttp3.OkHttpClient?,
+        mime: String?, asHls: Boolean, includeAudio: Boolean = true, includeText: Boolean = true,
+    ): MediaSource {
+        val client = restricted ?: if (TorrServerClient.streamTarget(video.videoUrl) != null) {
             vm.torrentStreamClient
         } else {
             applicationContext.container.videoClient
         }
-        val http = OkHttpDataSource.Factory(client).setDefaultRequestProperties(pb.headers)
+        val http = OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers)
         // A Hikari manifest and its child playlists/tracks must use the same restricted HTTPS client.
-        val dataSource = if (pb.restrictedClient != null) http else DefaultDataSource.Factory(this, http)
+        val dataSource = if (restricted != null) http else DefaultDataSource.Factory(this, http)
         val factory = DefaultMediaSourceFactory(dataSource)
-        val subtitles = subtitleConfigs(video.subtitleTracks)
+        val subtitles = if (includeText) subtitleConfigs(video.subtitleTracks) else emptyList()
         val item = MediaItem.Builder()
             .setUri(Uri.parse(video.videoUrl))
-            .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else pb.mimeType ?: guessMime(video.videoUrl))
+            .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else mime ?: guessMime(video.videoUrl))
             .setSubtitleConfigurations(subtitles)
             .build()
         var source: MediaSource = factory.createMediaSource(item)
-        if (video.audioTracks.isNotEmpty()) {
+        if (includeAudio && video.audioTracks.isNotEmpty()) {
             // Every dub file carries its own name into the player (ExternalAudioSource), so «Аудиодорожка» tells
             // these tracks from the video's own ones and names them without reading how Media3 merged the sources.
             //
@@ -478,14 +520,7 @@ class PlayerActivity : ComponentActivity() {
             }
             source = MergingMediaSource(true, true, source, *audio.toTypedArray())
         }
-        val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
-        if (activeClip != null) source = ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
-        player.setMediaSource(
-            source,
-            if (activeClip != null) pb.startPositionMs.coerceIn(0, activeClip.durationMs) else pb.startPositionMs.coerceAtLeast(0),
-        )
-        player.prepare()
-        player.playWhenReady = !shortsMode || activeClip != null
+        return source
     }
 
     private suspend fun startShorts() {
@@ -846,6 +881,33 @@ class PlayerActivity : ComponentActivity() {
     }
 }
 
+internal fun Tracks.selectedAudioFormat(): Format? {
+    val group = groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected } ?: return null
+    return (0 until group.length).firstOrNull { group.isTrackSelected(it) }?.let(group::getTrackFormat)
+}
+
+internal fun Tracks.audioOverride(previous: Format?, url: String?): TrackSelectionOverride? {
+    if (previous == null && url == null) return null
+    for (group in groups) {
+        if (group.type != C.TRACK_TYPE_AUDIO) continue
+        for (i in 0 until group.length) {
+            val format = group.getTrackFormat(i)
+            val matches = if (previous != null) format == previous else format.externalAudio?.url == url
+            if (matches && group.isTrackSupported(i)) return TrackSelectionOverride(group.mediaTrackGroup, i)
+        }
+    }
+    return null
+}
+
+internal fun includerSource(picture: MediaSource, audio: MediaSource): MediaSource = MergingMediaSource(
+    false, false,
+    FilteringMediaSource(picture, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
+    FilteringMediaSource(audio, C.TRACK_TYPE_AUDIO),
+)
+
+internal fun Tracks.hasIncluderTracks(): Boolean =
+    listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).all { type -> groups.any { it.type == type && it.isSupported } }
+
 interface PlayerActions {
     fun back()
     fun next()
@@ -860,6 +922,8 @@ interface PlayerActions {
     fun selectVariants(variants: List<Pair<Int, Int>>, pick: QualityPick, byDub: Boolean) {}
     fun loadHoster(hoster: Int)
     fun loadAllHosters()
+    fun findIncluder(refresh: Boolean = false) {}
+    fun applyIncluder(pair: IncluderPair?) {}
     fun retry()
     fun refreshLink() = retry()
     fun openWebView(url: String)
@@ -873,8 +937,7 @@ interface PlayerActions {
     /** A track of the video itself chosen in «Аудиодорожка»: the next episodes start without a torrent dub. */
     fun keepOwnAudio() {}
 
-    /** The opening (or the ending) starts right now: the AniSkip marks of this dub are moved to it. */
-    fun markSkip(ending: Boolean) {}
+    fun markEnding() {}
 
     /** Drops the hand correction of the AniSkip marks for this dub. */
     fun resetSkip() {}

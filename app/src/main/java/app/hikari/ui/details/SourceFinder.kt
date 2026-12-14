@@ -88,12 +88,17 @@ class SourceFinder(private val c: AppContainer, private val scope: CoroutineScop
         this.names = names
         val keys = CatalogMatcher.keys(names)
         launchSearch(manualQuery = null) { source ->
-            if (source is HikariSource && source.usesTorrents && catalogId != null) {
-                searchPackageTitle(source, catalogId, names, anime)
-            } else {
-                searchOne(source, names, keys)
-            }
+            findIn(source, names, catalogId, anime, keys)
         }
+    }
+
+    internal suspend fun findIn(
+        source: AnimeCatalogueSource, names: CatalogMatcher.Names, catalogId: Long?, anime: CatalogAnime?,
+        keys: Set<String> = CatalogMatcher.keys(names),
+    ): FoundSource = if (source is HikariSource && source.usesTorrents && catalogId != null) {
+        searchPackageTitle(source, catalogId, names, anime)
+    } else {
+        searchOne(source, names, keys)
     }
 
     /** Searches every source for the user's own [query]; every result is a candidate. */

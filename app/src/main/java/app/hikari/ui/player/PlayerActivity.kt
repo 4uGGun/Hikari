@@ -87,7 +87,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.CancellationException
 import app.hikari.ui.shorts.captionAudio
 
 class PlayerActivity : ComponentActivity() {
@@ -101,6 +100,8 @@ class PlayerActivity : ComponentActivity() {
     private var separate by mutableStateOf<IncluderAudio?>(null)
     private var alignment: Job? = null
     private var transport: Job? = null
+    private var appliedOffsetMs = 0L
+    private var aligning by mutableStateOf(false)
     private var alignmentStatus by mutableStateOf("")
 
     /** The decoders: the phone's, and FFmpeg for what they cannot play. */
@@ -234,6 +235,7 @@ class PlayerActivity : ComponentActivity() {
 
     private val actions = object : PlayerActions {
         override val separateAudio get() = separate?.audio
+        override val syncing get() = aligning
         override val syncStatus get() = alignmentStatus
         override fun realign() { current?.let { alignAudio(it) } }
         override fun back() = finish()
@@ -478,6 +480,8 @@ class PlayerActivity : ComponentActivity() {
         alignment?.cancel()
         alignment = null
         alignmentStatus = ""
+        appliedOffsetMs = 0L
+        aligning = false
         transport?.cancel()
         separate?.release()
         separate = null
@@ -487,7 +491,7 @@ class PlayerActivity : ComponentActivity() {
         val mix = pb.mix ?: return
         if (separate == null && mix.audio !== mix.picture) {
             Diag.w("Player", "Инклудер · $reason Пробуем раздельное воспроизведение")
-            startSeparate(pb, 0, player.currentPosition, player.playWhenReady)
+            startSeparate(pb, appliedOffsetMs, player.currentPosition, player.playWhenReady)
         } else vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, reason)
     }
 
@@ -534,7 +538,7 @@ class PlayerActivity : ComponentActivity() {
         player.prepare()
         player.playWhenReady = play
         openAudio()
-        link.attach()
+        link.attach(positioned = true)
         transport = lifecycleScope.launch {
             while (isActive && separate === link) {
                 delay(if (player.currentPosition + link.offsetMs < 0) 40 else 500)
@@ -547,48 +551,74 @@ class PlayerActivity : ComponentActivity() {
         val mix = pb.mix ?: return
         if (mix.audio === mix.picture || alignment?.isActive == true) return
         val duration = IncluderSync.WINDOW_MS
-        val nearPlayhead = (player.currentPosition - duration / 3).coerceAtLeast(0)
-        val end = player.duration
-        val start = if (end == C.TIME_UNSET) nearPlayhead else nearPlayhead.coerceAtMost((end - duration).coerceAtLeast(0))
+        val marks = vm.state.value.chapters + mix.audio.video.timestamps
+        val scenes = IncluderSync.scenes(player.currentPosition, player.duration, marks)
         val selected = (separate?.audio ?: player).currentTracks.selectedAudioFormat()
         val external = selected?.externalAudio?.url ?: pb.selectAudioUrl?.takeIf { mix.audio.choice.original && selected == null }
-        suspend fun samples(stream: IncluderStream, dub: Boolean): FloatArray {
+        suspend fun samples(start: Long, dub: Boolean): FloatArray {
+            val stream = if (dub) mix.audio else mix.picture
             val file = if (dub && external != null) stream.video.copy(videoUrl = external) else stream.video
             val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
-            val source = mediaSource(file, stream.headers, stream.client, mime, false, includeAudio = false, includeText = false)
-            val clip = ClippingMediaSource(source, start * 1000, (start + duration) * 1000)
+            val hls = mime == null && file === stream.video && if (dub) {
+                selected?.containerMimeType == MimeTypes.APPLICATION_M3U8
+            } else triedAsHls
+            val source = mediaSource(file, stream.headers, stream.client, mime, hls, includeAudio = false, includeText = false)
+            val clip = ClippingMediaSource.Builder(source).setStartPositionMs(start).setEndPositionMs(start + duration).build()
             return captionAudio(this, clip, start, duration, preferred = selected?.takeIf { dub && external == null })
         }
-        alignmentStatus = "Сравниваем звук…"
+        aligning = true
         alignment = lifecycleScope.launch {
-            val offset = try {
-                withTimeoutOrNull(25_000) {
-                    val reference = samples(mix.picture, false)
-                    val dub = samples(mix.audio, true)
-                    withContext(Dispatchers.Default) { IncluderSync.offsetMs(reference, dub) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Diag.w("Player", "Инклудер · автоподгон недоступен (${e.javaClass.simpleName})")
-                null
+            var failed = 0
+            var attempted = 0
+            val match = withTimeoutOrNull(55_000) {
+                IncluderSync.findMatch(scenes, progress = { scene, i ->
+                    attempted++
+                    alignmentStatus = "${i + 1}/${scenes.size} · ${scene.label}…"
+                }, failed = { scene, error ->
+                    failed++
+                    val reason = (error as? PlaybackException)?.errorCodeName ?: error?.javaClass?.simpleName ?: "Мало звука или тайм-аут"
+                    Diag.w("Player", "Инклудер · ${scene.label} · $reason")
+                }, samples = ::samples)
             }
             if (current?.token != pb.token || !isActive) return@launch
-            if (offset == null) {
-                alignmentStatus = "Нет уверенного совпадения. Попробуйте другую сцену"
+            aligning = false
+            if (match == null) {
+                alignmentStatus = when {
+                    attempted < scenes.size -> "Истекло время поиска"
+                    failed == scenes.size -> "Не удалось прочитать звук"
+                    else -> "Нет надёжного совпадения"
+                }
                 return@launch
             }
-            val shift = if (kotlin.math.abs(offset) < 60) 0L else offset
-            alignmentStatus = if (shift == 0L) "Звук совпадает" else "Смещение дорожки ${if (shift > 0) "+" else ""}$shift мс"
+            val shift = if (kotlin.math.abs(match.offsetMs) < 60) 0L else match.offsetMs
+            val value = if (shift == 0L) "Звук совпадает" else "${if (shift > 0) "+" else ""}$shift мс"
+            alignmentStatus = "${match.scene.label} · $value"
             Diag.i("Player", "Инклудер · $alignmentStatus")
+            if (appliedOffsetMs == shift || player.playbackState == Player.STATE_ENDED) return@launch
+            appliedOffsetMs = shift
             val link = separate
             if (link != null) {
                 link.offsetMs = shift
                 link.follow(true)
-            } else if (shift != 0L && player.playbackState != Player.STATE_ENDED) {
+            } else if (shift < 0) {
                 startSeparate(pb, shift, player.currentPosition, player.playWhenReady)
+            } else {
+                previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
+                selectedAudioFor = -1
+                player.setMediaSource(mergedSource(mix, triedAsHls), player.currentPosition)
+                player.prepare()
             }
         }
+    }
+
+    private fun mergedSource(mix: IncluderMix, asHls: Boolean): MediaSource {
+        val picture = mix.picture
+        val audio = mix.audio
+        return includerSource(
+            mediaSource(picture.video, picture.headers, picture.client, picture.mime, asHls && picture.mime == null, includeAudio = false),
+            mediaSource(audio.video, audio.headers, audio.client, audio.mime, false, includeText = false),
+            appliedOffsetMs,
+        )
     }
 
     private fun prepare(pb: Playback, asHls: Boolean, clip: ShortsClip? = null) {
@@ -598,9 +628,11 @@ class PlayerActivity : ComponentActivity() {
         previousAudio = if (old != null && old.episodeId == pb.episodeId && (old.mix != null || pb.mix != null) &&
             (old.mix?.audio?.video ?: old.video).videoUrl == (pb.mix?.audio?.video ?: pb.video).videoUrl &&
             old.selectAudioUrl == pb.selectAudioUrl) (separate?.audio ?: player).currentTracks.selectedAudioFormat() ?: previousAudio else null
-        val retrySeparate = old?.token == pb.token && separate != null
-        val offset = separate?.offsetMs ?: 0L
+        val retry = old?.token == pb.token
+        val retrySeparate = retry && separate != null
+        val offset = if (retry) appliedOffsetMs else 0L
         clearIncluder()
+        appliedOffsetMs = offset
         current = pb
         triedAsHls = asHls
         val mix = pb.mix
@@ -614,12 +646,7 @@ class PlayerActivity : ComponentActivity() {
             val stream = mix.picture
             mediaSource(stream.video, stream.headers, stream.client, stream.mime, asHls && stream.mime == null)
         } else {
-            val picture = mix.picture
-            val audio = mix.audio
-            includerSource(
-                mediaSource(picture.video, picture.headers, picture.client, picture.mime, asHls && picture.mime == null, includeAudio = false),
-                mediaSource(audio.video, audio.headers, audio.client, audio.mime, false, includeText = false),
-            )
+            mergedSource(mix, asHls)
         }
         val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
         if (activeClip != null) source = ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
@@ -1063,17 +1090,23 @@ internal fun includerHlsAudio(factory: DataSource.Factory, item: MediaItem): Med
         }).createMediaSource(item)
 }
 
-internal fun includerSource(picture: MediaSource, audio: MediaSource): MediaSource = MergingMediaSource(
-    false, false,
-    FilteringMediaSource(picture, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
-    FilteringMediaSource(audio, C.TRACK_TYPE_AUDIO),
-)
+internal fun includerSource(picture: MediaSource, audio: MediaSource, offsetMs: Long = 0L): MediaSource {
+    // When the same event occurs later in the dub, trim its lead-in and let Media3 use one clock.
+    val sound = FilteringMediaSource(audio, C.TRACK_TYPE_AUDIO)
+    val aligned = if (offsetMs > 0) ClippingMediaSource.Builder(sound)
+        .setStartPositionMs(offsetMs).setEnableInitialDiscontinuity(false).build() else sound
+    return MergingMediaSource(
+        offsetMs > 0, false,
+        FilteringMediaSource(picture, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)), aligned,
+    )
+}
 
 internal fun Tracks.hasIncluderTracks(): Boolean =
     listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).all { type -> groups.any { it.type == type && it.isSupported } }
 
 interface PlayerActions {
     val separateAudio: Player? get() = null
+    val syncing: Boolean get() = false
     val syncStatus: String get() = ""
     fun realign() {}
     fun back()

@@ -1,5 +1,11 @@
 package app.hikari.ui.player
 
+import eu.kanade.tachiyomi.animesource.model.ChapterType
+import eu.kanade.tachiyomi.animesource.model.TimeStamp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.sqrt
@@ -10,6 +16,60 @@ internal object IncluderSync {
     private const val FRAME = 160 // 10 ms
     private const val RANGE = 800 // ±8 seconds
     private const val MIN_OVERLAP = 600
+
+    data class Scene(val label: String, val startMs: Long)
+    data class Match(val scene: Scene, val offsetMs: Long)
+
+    fun scenes(position: Long, duration: Long, chapters: List<TimeStamp>): List<Scene> = buildList {
+        val last = if (duration > 0) (duration - WINDOW_MS).coerceAtLeast(0) else Long.MAX_VALUE
+        fun addScene(label: String, start: Long) {
+            val actual = start.coerceIn(0, last)
+            if (none { abs(it.startMs - actual) < WINDOW_MS * 2 / 3 }) add(Scene(label, actual))
+        }
+        fun middle(type: ChapterType): Long? = chapters.firstOrNull {
+            it.type == type && it.start.isFinite() && it.end.isFinite() && it.start >= 0 &&
+                it.end - it.start >= 6 && (duration <= 0 || it.end * 1000 <= duration + 1000)
+        }?.let { ((it.start + it.end) * 500).toLong() - WINDOW_MS / 2 }
+
+        addScene("Текущая сцена", position - WINDOW_MS / 3)
+        val ending = middle(ChapterType.Ending)
+        val opening = middle(ChapterType.Opening) ?: middle(ChapterType.MixedOp)
+        if (ending != null) addScene("Эндинг", ending)
+        else if (duration > 0) addScene("Конец серии", duration - minOf(65_000, duration / 4))
+        if (opening != null) addScene("Опенинг", opening)
+        else addScene("Начало серии", if (duration > 0) minOf(48_000, duration / 6) else 0)
+        if (duration > 0) addScene("Середина серии", duration / 2 - WINDOW_MS / 2)
+    }
+
+    suspend fun findMatch(
+        scenes: List<Scene>,
+        progress: (Scene, Int) -> Unit,
+        failed: (Scene, Exception?) -> Unit,
+        samples: suspend (startMs: Long, dub: Boolean) -> FloatArray,
+    ): Match? {
+        for ((index, scene) in scenes.withIndex()) {
+            progress(scene, index)
+            try {
+                // Each slow source gets a limit. A failed seek at the end must not block the opening.
+                val pair = withTimeoutOrNull(18_000) {
+                    val reference = samples(scene.startMs, false)
+                    if (reference.size < MIN_OVERLAP * FRAME) reference to FloatArray(0)
+                    else reference to samples(scene.startMs, true)
+                }
+                if (pair == null || minOf(pair.first.size, pair.second.size) < MIN_OVERLAP * FRAME) {
+                    failed(scene, null)
+                    continue
+                }
+                val shift = withContext(Dispatchers.Default) { offsetMs(pair.first, pair.second) }
+                if (shift != null) return Match(scene, shift)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed(scene, e)
+            }
+        }
+        return null
+    }
 
     // Positive changes in log energy. Separate low and high frequencies so speech does not mask effects.
     private fun attacks(pcm: FloatArray): Array<DoubleArray> {

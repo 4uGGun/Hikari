@@ -9,6 +9,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
@@ -41,6 +42,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
@@ -132,6 +135,7 @@ class IncluderTest {
     // Exercise track selection and read encoded samples on the playback thread, without hardware codecs.
     private class SampleReader(type: Int) : BaseRenderer(type) {
         @Volatile var samples = 0
+        @Volatile var lastOffsetMs = -1L
         private val buffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
         private val holder = FormatHolder()
         override fun getName() = "SampleReader"
@@ -142,7 +146,13 @@ class IncluderTest {
         override fun isEnded() = hasReadStreamToEnd() && isCurrentStreamFinal
         override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
             buffer.clear()
-            if (readSource(holder, buffer, 0) == C.RESULT_BUFFER_READ && !buffer.isEndOfStream) samples++
+            if (readSource(holder, buffer, 0) == C.RESULT_BUFFER_READ && !buffer.isEndOfStream) {
+                if (holder.format?.sampleMimeType == MimeTypes.AUDIO_RAW) {
+                    val pcmMs = buffer.data!!.order(ByteOrder.LITTLE_ENDIAN).getShort(0).toInt()
+                    lastOffsetMs = pcmMs - (buffer.timeUs - streamOffsetUs) / 1000
+                }
+                samples++
+            }
         }
     }
 
@@ -214,13 +224,89 @@ class IncluderTest {
         }
     }
 
+    @Test fun offset4040UsesOneClockAndSurvivesForwardAndBackwardSeeks() {
+        // The sample value is its original time in ms, so the data and the shifted timestamps can be compared.
+        val wav = ByteBuffer.allocate(44 + 12 * 16000).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray())
+            putInt(16); putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
+            put("data".toByteArray()); putInt(capacity() - 44)
+            repeat(12 * 8000) { putShort((it / 8).toShort()) }
+        }.array()
+        val audio = SampleReader(C.TRACK_TYPE_AUDIO)
+        val video = SampleReader(C.TRACK_TYPE_VIDEO)
+        val readers = RenderersFactory { _, _, _, _, _ -> arrayOf(video, audio) }
+        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<TestApp>(), readers).build()
+        val main = shadowOf(Looper.getMainLooper())
+        val factory = DataSource.Factory {
+            ByteArrayDataSource { uri -> if (uri.lastPathSegment == "test.wav") wav else
+                javaClass.getResourceAsStream("/includer/" + uri.lastPathSegment)!!.use { it.readBytes() } }
+        }
+        fun source(name: String) = DefaultMediaSourceFactory(factory).createMediaSource(MediaItem.fromUri("memory://test/$name"))
+        try {
+            player.setMediaSource(includerSource(source("sample.m3u8"), source("test.wav"), 4040), 200)
+            player.prepare()
+            for (target in listOf(200L, 2600L, 700L)) {
+                val before = audio.samples
+                if (target != 200L) player.seekTo(target)
+                for (i in 0..300) {
+                    main.idleFor(15, TimeUnit.MILLISECONDS)
+                    player.playerError?.let { throw it }
+                    if (player.playbackState == Player.STATE_READY && audio.samples > before) break
+                    Thread.sleep(8)
+                }
+                assertEquals(Player.STATE_READY, player.playbackState)
+                assertEquals(target, player.currentPosition)
+                assertTrue(audio.samples > before)
+                assertEquals(4040L, audio.lastOffsetMs)
+            }
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test fun separatePlaybackDoesNotRepeatSeekWhenDubLags() {
+        val context = ApplicationProvider.getApplicationContext<TestApp>()
+        val picture = object : ForwardingPlayer(ExoPlayer.Builder(context).build()) {
+            override fun getCurrentPosition() = 10_000L
+            override fun isPlaying() = true
+        }
+        val sound = object : ForwardingPlayer(ExoPlayer.Builder(context).build()) {
+            var seeks = 0
+            var ms = 13_740L
+            override fun getCurrentPosition() = ms
+            override fun isPlaying() = true
+            override fun getPlaybackState() = Player.STATE_READY
+            override fun seekTo(positionMs: Long) { seeks++ }
+        }
+        val link = IncluderAudio(picture, sound, 4040)
+        try {
+            link.attach()
+            repeat(20) { link.follow() }
+            assertEquals(1, sound.seeks)
+            assertTrue(sound.playbackParameters.speed > 1f)
+            sound.ms = 14040L
+            link.follow()
+            assertEquals(1f, sound.playbackParameters.speed)
+            link.offsetMs = -4040L
+            link.follow(true)
+            sound.ms = 6300L
+            repeat(20) { link.follow() }
+            assertEquals(2, sound.seeks)
+            assertTrue(sound.playbackParameters.speed < 1f)
+        } finally {
+            link.release()
+            picture.release()
+        }
+    }
+
+    @Test fun shiftedHlsSeeksWithPicture() = checkPlayback("sample.m3u8", "incomplete.m3u8", 80, 32000, 950)
     @Test fun hlsWithMissingAudioCodecInMaster() = checkPlayback("sample.m3u8", "incomplete.m3u8", 80, 32000)
     @Test fun mp4PictureWithMp4Audio() = checkPlayback("picture.mp4", "sound.mp4", 64, 44100)
     @Test fun hlsPictureWithMp4Audio() = checkPlayback("sample.m3u8", "sound.mp4", 80, 44100)
     @Test fun mp4PictureWithHlsAudio() = checkPlayback("picture.mp4", "sample.m3u8", 64, 32000)
     @Test fun hlsPictureWithHlsAudio() = checkPlayback("sample.m3u8", "sample.m3u8", 80, 32000)
 
-    private fun checkPlayback(picture: String, sound: String, width: Int, rate: Int) {
+    private fun checkPlayback(picture: String, sound: String, width: Int, rate: Int, offset: Long = 0) {
         val factory = DataSource.Factory {
             ByteArrayDataSource { uri -> javaClass.getResourceAsStream("/includer/" + uri.lastPathSegment)!!.use { it.readBytes() } }
         }
@@ -243,7 +329,7 @@ class IncluderTest {
             val soundSource = if (sound.endsWith(".m3u8")) {
                 includerHlsAudio(factory, MediaItem.fromUri("memory://test/$sound"))
             } else source(sound)
-            player.setMediaSource(includerSource(source(picture), soundSource), 800L)
+            player.setMediaSource(includerSource(source(picture), soundSource, offset), 800L)
             player.prepare()
             awaitReady()
             val groups = player.currentTracks.groups

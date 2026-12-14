@@ -22,12 +22,13 @@ internal class IncluderAudio(private val video: Player, val audio: Player, var o
         }
     }
 
-    fun attach() {
+    fun attach(positioned: Boolean = false) {
         audio.volume = video.volume
         audio.playbackParameters = video.playbackParameters
         video.addListener(listener)
         audio.addListener(listener)
-        follow(true)
+        waitingForStart = video.currentPosition + offsetMs < 0
+        follow(!positioned)
     }
 
     fun follow(seek: Boolean = false) {
@@ -41,11 +42,18 @@ internal class IncluderAudio(private val video: Player, val audio: Player, var o
             return
         }
         if (beyondEnd) return
-        // Don't keep seeking a buffering player, which would cancel each pending network request.
-        val resuming = waitingForStart
+        // Explicit seeks and a changed offset are the only reasons to flush buffered audio.
+        // A slow network can otherwise cause a loop of seeking, buffering and falling behind.
         waitingForStart = false
-        if (seek || resuming || (audio.playbackState == Player.STATE_READY && abs(audio.currentPosition - target) > 220)) {
-            audio.seekTo(target)
+        if (seek) audio.seekTo(target)
+        val base = video.playbackParameters
+        val error = target - audio.currentPosition
+        val correction = if (!seek && play && audio.isPlaying && abs(error) > 60) {
+            (error / 2500f).coerceIn(-0.08f, 0.08f)
+        } else 0f
+        val speed = base.speed * (1f + correction)
+        if (abs(audio.playbackParameters.speed - speed) > 0.005f || (correction == 0f && audio.playbackParameters != base)) {
+            audio.playbackParameters = base.withSpeed(speed)
         }
         if (play && !audio.playWhenReady && audio.playbackState != Player.STATE_ENDED) audio.play()
     }

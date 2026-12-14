@@ -66,6 +66,9 @@ internal fun IncluderPanel(state: PlayerState, actions: PlayerActions, onClose: 
                         picker = Picker.Picture
                     }
                     ToggleSetting("Запомнить для следующих серий", null, keep, { keep = it })
+                    if (mix != null && mix.audio !== mix.picture && audio == mix.audio.choice && picture == mix.picture.choice) {
+                        OptionRow("Подогнать звук заново", false, actions::realign, subtitle = actions.syncStatus)
+                    }
                 }
                 if (!(audio.original && picture.original) && state.status == null) item {
                     Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {

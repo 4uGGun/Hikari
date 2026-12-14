@@ -1096,11 +1096,15 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
     }
 
+    private class MixFailure(val reason: String) : Exception()
+
     private suspend fun mixStream(choice: IncluderChoice, pb: Playback): IncluderStream {
         if (choice.original) return IncluderStream(choice, pb.video, pb.headers, pb.mimeType, pb.restrictedClient)
         val src = c.sources.get(choice.sourceId) ?: throw SourceMissingException(choice.sourceId)
-        val resolved = (resolve(src, choice.video.copy(), choice.host) as? ResolvedVideo.Ready)?.video
-            ?: error("Видео недоступно")
+        val resolved = when (val result = resolve(src, choice.video.copyForResolution(), choice.host)) {
+            is ResolvedVideo.Ready -> result.video
+            is ResolvedVideo.Failed -> throw MixFailure(result.problem.message)
+        }
         if (TorrServerClient.isTorrent(resolved.videoUrl)) {
             if (!holdsTorrServer) {
                 holdsTorrServer = true
@@ -1119,22 +1123,33 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
                 emptyMap(), StreamProbe.guessMime(stream.url), null, stream.hash)
         }
         val headers = VideoResolver.headersFor(src, resolved)
-        val probe = StreamProbe.probe(videoClient(src), resolved.videoUrl, headers)
-        check(probe is StreamProbe.Result.Playable)
+        val probe = when (val result = StreamProbe.probe(videoClient(src), resolved.videoUrl, headers)) {
+            is StreamProbe.Result.Playable -> result
+            is StreamProbe.Result.Broken -> throw MixFailure(result.reason)
+        }
         return IncluderStream(choice, resolved, headers.names().associateWith { headers.values(it).joinToString(", ") },
             probe.mimeType, (src as? HikariSource)?.mediaClient)
     }
 
-    private suspend fun preparePair(pair: IncluderPair, pb: Playback): IncluderMix? = try {
-        val audio = mixStream(pair.audio, pb)
-        val picture = if (pair.audio == pair.picture) audio else mixStream(pair.picture, pb)
-        IncluderMix(audio, picture, pair.remember)
-    } catch (_: TimeoutCancellationException) {
-        null
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
+    private suspend fun preparePair(pair: IncluderPair, pb: Playback, report: (String) -> Unit = {}): IncluderMix? {
+        suspend fun open(choice: IncluderChoice, role: String): IncluderStream? = try {
+            mixStream(choice, pb)
+        } catch (e: Exception) {
+            val reason = when (e) {
+                is TimeoutCancellationException -> PlaybackProblem.SourceTimeout.message
+                is CancellationException -> throw e
+                is MixFailure -> e.reason
+                is SourceMissingException -> PlaybackProblem.SourceMissing.message
+                else -> if (choice.torrent) PlaybackProblem.TorrentUnavailable.message else videoLoadingProblem(e).message
+            }
+            val message = "$role · ${choice.sourceName} · $reason"
+            Diag.w(TAG, "Инклудер · $message")
+            report(message)
+            null
+        }
+        val audio = open(pair.audio, "Озвучка") ?: return null
+        val picture = if (pair.audio == pair.picture) audio else open(pair.picture, "Видео") ?: return null
+        return IncluderMix(audio, picture, pair.remember)
     }
 
     private suspend fun restorePair(pb: Playback): IncluderMix? {
@@ -1178,11 +1193,12 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         mixJob?.cancel()
         mixJob = viewModelScope.launch {
             _state.update { it.copy(status = "Инклудер · подключаем потоки…") }
-            val next = pair?.let { preparePair(it, pb) }
+            var issue = "Не удалось подключить поток. Попробуйте другой источник"
+            val next = pair?.let { preparePair(it, pb) { message -> issue = message } }
             if (_state.value.playback?.token != pb.token) return@launch
             if (pair != null && next == null) {
                 _state.update { it.copy(status = null) }
-                _messages.trySend("Не удалось подключить поток. Попробуйте другой источник")
+                _messages.trySend(issue)
                 releaseExtraTorrents()
                 return@launch
             }
@@ -1199,11 +1215,12 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         )) }
     }
 
-    fun includerFailed(failedToken: Int, ms: Long, playing: Boolean) {
+    fun includerFailed(failedToken: Int, ms: Long, playing: Boolean, reason: String) {
         val pb = _state.value.playback ?: return
         if (pb.token != failedToken || pb.mix == null) return
         mixJob?.cancel()
-        _messages.trySend("Не удалось совместить дорожки. Включили исходное видео")
+        Diag.w(TAG, "Инклудер · $reason")
+        _messages.trySend("$reason Вернули исходное видео")
         switchMix(pb, null, ms, playing)
     }
 

@@ -10,12 +10,19 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.hikari.TestApp
@@ -122,29 +129,130 @@ class IncluderTest {
         assertTrue(selected!!.remember)
     }
 
-    @Test fun media3SelectsOnlyPictureFromOneMp4AndOnlyAudioFromTheOther() {
-        fun mp4(name: String) = ProgressiveMediaSource.Factory {
-            ByteArrayDataSource(javaClass.getResourceAsStream("/includer/$name.mp4")!!.use { it.readBytes() })
-        }.createMediaSource(MediaItem.fromUri("memory://test/$name.mp4"))
-        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<TestApp>()).build()
+    // Exercise track selection and read encoded samples on the playback thread, without hardware codecs.
+    private class SampleReader(type: Int) : BaseRenderer(type) {
+        @Volatile var samples = 0
+        private val buffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
+        private val holder = FormatHolder()
+        override fun getName() = "SampleReader"
+        override fun supportsFormat(format: Format) = RendererCapabilities.create(
+            if (MimeTypes.getTrackType(format.sampleMimeType) == trackType) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_TYPE,
+        )
+        override fun isReady() = samples > 0 || isSourceReady
+        override fun isEnded() = hasReadStreamToEnd() && isCurrentStreamFinal
+        override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+            buffer.clear()
+            if (readSource(holder, buffer, 0) == C.RESULT_BUFFER_READ && !buffer.isEndOfStream) samples++
+        }
+    }
+
+    @Test fun legacyLinkSurvivesResolutionCopy() {
+        val link = Video("https://example.org/page", "1080p", null as String?, null, emptyList(), emptyList())
+        val copy = link.copyForResolution()
+        assertEquals("https://example.org/page", copy.url)
+        copy.videoUrl = "https://example.org/resolved.mp4"
+        assertEquals("null", link.videoUrl)
+    }
+
+    @Test fun separatePlayersFollowSeeksPauseSpeedAndMute() {
+        val context = ApplicationProvider.getApplicationContext<TestApp>()
+        fun makePlayer(type: Int, file: String): ExoPlayer {
+            val readers = RenderersFactory { _, _, _, _, _ -> arrayOf(SampleReader(type)) }
+            val bytes = javaClass.getResourceAsStream("/includer/$file.mp4")!!.use { it.readBytes() }
+            val source = DefaultMediaSourceFactory(DataSource.Factory { ByteArrayDataSource(bytes) })
+                .createMediaSource(MediaItem.fromUri("memory://test/$file.mp4"))
+            return ExoPlayer.Builder(context, readers).build().apply { setMediaSource(source); prepare() }
+        }
+        val picture = makePlayer(C.TRACK_TYPE_VIDEO, "picture")
+        val audio = makePlayer(C.TRACK_TYPE_AUDIO, "sound")
+        val link = IncluderAudio(picture, audio, 300)
         try {
-            // Read real MP4 track groups without depending on a hardware decoder in Robolectric.
-            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
-            player.setMediaSource(includerSource(mp4("picture"), mp4("sound")), 800L)
-            player.prepare()
+            link.attach()
             val main = shadowOf(Looper.getMainLooper())
             for (i in 0..300) {
                 main.idleFor(20, TimeUnit.MILLISECONDS)
-                if (player.playbackState == Player.STATE_READY || player.playerError != null) break
+                if (picture.playbackState == Player.STATE_READY && audio.playbackState == Player.STATE_READY) break
                 Thread.sleep(10)
             }
-            assertNull(player.playerError)
+            assertEquals(Player.STATE_READY, picture.playbackState)
+            assertEquals(Player.STATE_READY, audio.playbackState)
+            picture.seekTo(700)
+            main.idle() // Media3 delivers Player.Listener.onEvents on the application looper.
+            assertEquals(1000L, audio.currentPosition)
+            picture.seekTo(100)
+            main.idle()
+            assertEquals(400L, audio.currentPosition)
+            picture.seekTo(850)
+            picture.seekTo(700)
+            main.idle()
+            assertEquals(1000L, audio.currentPosition)
+            picture.setPlaybackSpeed(1.5f)
+            picture.volume = 0f
+            main.idle()
+            assertEquals(1.5f, audio.playbackParameters.speed)
+            assertEquals(0f, audio.volume)
+            link.offsetMs = -900
+            link.follow(true)
+            assertEquals(0L, audio.currentPosition)
+            assertFalse(audio.playWhenReady)
+            picture.seekTo(1200)
+            main.idle()
+            assertEquals(300L, audio.currentPosition)
+            picture.play()
+            for (i in 0..150) {
+                main.idleFor(5, TimeUnit.MILLISECONDS)
+                if (audio.playWhenReady) break
+                Thread.sleep(5)
+            }
+            assertTrue(audio.playWhenReady)
+            picture.pause()
+            main.idle()
+            assertFalse(audio.playWhenReady)
+        } finally {
+            link.release()
+            picture.release()
+        }
+    }
+
+    @Test fun hlsWithMissingAudioCodecInMaster() = checkPlayback("sample.m3u8", "incomplete.m3u8", 80, 32000)
+    @Test fun mp4PictureWithMp4Audio() = checkPlayback("picture.mp4", "sound.mp4", 64, 44100)
+    @Test fun hlsPictureWithMp4Audio() = checkPlayback("sample.m3u8", "sound.mp4", 80, 44100)
+    @Test fun mp4PictureWithHlsAudio() = checkPlayback("picture.mp4", "sample.m3u8", 64, 32000)
+    @Test fun hlsPictureWithHlsAudio() = checkPlayback("sample.m3u8", "sample.m3u8", 80, 32000)
+
+    private fun checkPlayback(picture: String, sound: String, width: Int, rate: Int) {
+        val factory = DataSource.Factory {
+            ByteArrayDataSource { uri -> javaClass.getResourceAsStream("/includer/" + uri.lastPathSegment)!!.use { it.readBytes() } }
+        }
+        fun source(name: String) = DefaultMediaSourceFactory(factory).createMediaSource(MediaItem.fromUri("memory://test/$name"))
+        val video = SampleReader(C.TRACK_TYPE_VIDEO)
+        val audio = SampleReader(C.TRACK_TYPE_AUDIO)
+        val renderers = RenderersFactory { _, _, _, _, _ -> arrayOf(video, audio) }
+        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<TestApp>(), renderers).build()
+        try {
+            val main = shadowOf(Looper.getMainLooper())
+            fun awaitReady() {
+                for (i in 0..350) {
+                    main.idleFor(20, TimeUnit.MILLISECONDS)
+                    player.playerError?.let { throw it }
+                    if (player.playbackState == Player.STATE_READY && video.samples > 0 && audio.samples > 0) return
+                    Thread.sleep(10)
+                }
+                fail("state=${player.playbackState} video=${video.samples} audio=${audio.samples} tracks=${player.currentTracks.groups.map { it.type }}")
+            }
+            val soundSource = if (sound.endsWith(".m3u8")) {
+                includerHlsAudio(factory, MediaItem.fromUri("memory://test/$sound"))
+            } else source(sound)
+            player.setMediaSource(includerSource(source(picture), soundSource), 800L)
+            player.prepare()
+            awaitReady()
             val groups = player.currentTracks.groups
-            assertEquals(64, groups.single { it.type == C.TRACK_TYPE_VIDEO }.getTrackFormat(0).width)
-            assertEquals(44100, groups.single { it.type == C.TRACK_TYPE_AUDIO }.getTrackFormat(0).sampleRate)
+            assertTrue(player.currentTracks.hasIncluderTracks())
+            assertEquals(width, groups.single { it.type == C.TRACK_TYPE_VIDEO }.getTrackFormat(0).width)
+            assertEquals(rate, groups.single { it.type == C.TRACK_TYPE_AUDIO }.getTrackFormat(0).sampleRate)
             assertEquals(800L, player.currentPosition)
             player.seekTo(1600)
+            awaitReady()
             assertEquals(1600L, player.currentPosition)
         } finally {
             player.release()

@@ -50,6 +50,10 @@ import androidx.media3.common.Tracks
 import app.hikari.torrent.TorrServerClient
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsExtractorFactory
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -80,6 +84,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
+import app.hikari.ui.shorts.captionAudio
 
 class PlayerActivity : ComponentActivity() {
     private val vm: PlayerViewModel by viewModels {
@@ -89,6 +98,10 @@ class PlayerActivity : ComponentActivity() {
     private var inPip by mutableStateOf(false)
     private var preparedToken = -1
     private var current: Playback? = null
+    private var separate by mutableStateOf<IncluderAudio?>(null)
+    private var alignment: Job? = null
+    private var transport: Job? = null
+    private var alignmentStatus by mutableStateOf("")
 
     /** The decoders: the phone's, and FFmpeg for what they cannot play. */
     private lateinit var renderers: HikariRenderersFactory
@@ -178,6 +191,7 @@ class PlayerActivity : ComponentActivity() {
                     prepare(if (shortsMode) pb.copy(startPositionMs = 0) else pb, asHls = false)
                 } else if (pb == null && current != null && current?.episodeId != s.episode?.id) {
                     current = null
+                    clearIncluder()
                     player.stop()
                     player.clearMediaItems()
                 }
@@ -219,6 +233,9 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private val actions = object : PlayerActions {
+        override val separateAudio get() = separate?.audio
+        override val syncStatus get() = alignmentStatus
+        override fun realign() { current?.let { alignAudio(it) } }
         override fun back() = finish()
         override fun next() {
             saveProgress()
@@ -307,6 +324,7 @@ class PlayerActivity : ComponentActivity() {
     private val listener = object : Player.Listener {
         // MergingMediaSource changes group IDs. Reapply the selected track once, then allow manual changes.
         override fun onTracksChanged(tracks: Tracks) {
+            if (separate != null) return
             val pb = current ?: return
             if (selectedAudioFor == pb.token) return
             val wanted = pb.selectAudioUrl?.takeIf { pb.mix?.audio?.choice?.original != false }
@@ -341,9 +359,16 @@ class PlayerActivity : ComponentActivity() {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY) {
                 val pb = current
-                if (pb?.mix != null && !player.currentTracks.hasIncluderTracks()) {
-                    vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady)
-                    return
+                if (pb?.mix != null) {
+                    if (!player.currentTracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) {
+                        recoverMix(pb, "Нет доступного видео.")
+                        return
+                    }
+                    if (separate == null && !player.currentTracks.hasIncluderTracks()) {
+                        recoverMix(pb, "В выбранном потоке нет доступного звука.")
+                        return
+                    }
+                    if (alignment == null && pb.mix.audio !== pb.mix.picture) alignAudio(pb)
                 }
                 if (shortsMode) {
                     prepareShortClipWhenReady()
@@ -415,9 +440,9 @@ class PlayerActivity : ComponentActivity() {
                 return
             }
             val parsing = error.errorCode in PARSING_ERRORS
-            val unknownType = pb.mix?.let { it.audio.mime == null || it.picture.mime == null }
+            val unknownType = pb.mix?.let { it.picture.mime == null }
                 ?: ((pb.mimeType ?: guessMime(pb.video.videoUrl)) == null)
-            if (parsing && !triedAsHls && unknownType) {
+            if (parsing && !triedAsHls && unknownType && (pb.mix == null || separate != null)) {
                 prepare(pb.copy(startPositionMs = player.currentPosition), asHls = true)
                 return
             }
@@ -430,7 +455,7 @@ class PlayerActivity : ComponentActivity() {
                 nextShort(failed = true)
                 return
             }
-            if (pb.mix != null) vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady)
+            if (pb.mix != null) recoverMix(pb, "Видео · " + describe(error))
             else vm.onPlaybackError(playbackProblem(error), player.currentPosition.coerceAtLeast(pb.startPositionMs))
         }
     }
@@ -449,16 +474,140 @@ class PlayerActivity : ComponentActivity() {
         Diag.e("Player", "Воспроизведение прервано (${error.errorCodeName})$where", error)
     }
 
+    private fun clearIncluder() {
+        alignment?.cancel()
+        alignment = null
+        alignmentStatus = ""
+        transport?.cancel()
+        separate?.release()
+        separate = null
+    }
+
+    private fun recoverMix(pb: Playback, reason: String) {
+        val mix = pb.mix ?: return
+        if (separate == null && mix.audio !== mix.picture) {
+            Diag.w("Player", "Инклудер · $reason Пробуем раздельное воспроизведение")
+            startSeparate(pb, 0, player.currentPosition, player.playWhenReady)
+        } else vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, reason)
+    }
+
+    private fun startSeparate(pb: Playback, offset: Long, position: Long, play: Boolean) {
+        val mix = pb.mix ?: return
+        if (current?.token != pb.token || separate != null) return
+        previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
+        val sound = ExoPlayer.Builder(this, HikariRenderersFactory(this)).build()
+        val link = IncluderAudio(player, sound, offset)
+        separate = link
+        val a = mix.audio
+        val v = mix.picture
+        var retried = false
+        var chosen = false
+        fun openAudio() {
+            val source = mediaSource(a.video, a.headers, a.client, a.mime, retried, includeText = false)
+            sound.setMediaSource(FilteringMediaSource(source, C.TRACK_TYPE_AUDIO), (player.currentPosition + link.offsetMs).coerceAtLeast(0))
+            sound.prepare()
+        }
+        sound.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                if (chosen || separate !== link) return
+                val selection = tracks.audioOverride(previousAudio, pb.selectAudioUrl?.takeIf { a.choice.original }) ?: return
+                chosen = true
+                sound.trackSelectionParameters = sound.trackSelectionParameters.buildUpon().setOverrideForType(selection).build()
+            }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (separate === link && playbackState == Player.STATE_READY && !sound.currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
+                    vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "В потоке «${a.choice.label}» нет доступного звука.")
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                if (separate !== link) return
+                if (!retried && a.mime == null && error.errorCode in PARSING_ERRORS) {
+                    retried = true
+                    openAudio()
+                    return
+                }
+                vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "Озвучка «${a.choice.label}» · " + describe(error))
+            }
+        })
+        val video = mediaSource(v.video, v.headers, v.client, v.mime, triedAsHls && v.mime == null, includeAudio = false)
+        player.setMediaSource(FilteringMediaSource(video, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)), position.coerceAtLeast(0))
+        player.prepare()
+        player.playWhenReady = play
+        openAudio()
+        link.attach()
+        transport = lifecycleScope.launch {
+            while (isActive && separate === link) {
+                delay(if (player.currentPosition + link.offsetMs < 0) 40 else 500)
+                link.follow()
+            }
+        }
+    }
+
+    private fun alignAudio(pb: Playback) {
+        val mix = pb.mix ?: return
+        if (mix.audio === mix.picture || alignment?.isActive == true) return
+        val duration = IncluderSync.WINDOW_MS
+        val nearPlayhead = (player.currentPosition - duration / 3).coerceAtLeast(0)
+        val end = player.duration
+        val start = if (end == C.TIME_UNSET) nearPlayhead else nearPlayhead.coerceAtMost((end - duration).coerceAtLeast(0))
+        val selected = (separate?.audio ?: player).currentTracks.selectedAudioFormat()
+        val external = selected?.externalAudio?.url ?: pb.selectAudioUrl?.takeIf { mix.audio.choice.original && selected == null }
+        suspend fun samples(stream: IncluderStream, dub: Boolean): FloatArray {
+            val file = if (dub && external != null) stream.video.copy(videoUrl = external) else stream.video
+            val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
+            val source = mediaSource(file, stream.headers, stream.client, mime, false, includeAudio = false, includeText = false)
+            val clip = ClippingMediaSource(source, start * 1000, (start + duration) * 1000)
+            return captionAudio(this, clip, start, duration, preferred = selected?.takeIf { dub && external == null })
+        }
+        alignmentStatus = "Сравниваем звук…"
+        alignment = lifecycleScope.launch {
+            val offset = try {
+                withTimeoutOrNull(25_000) {
+                    val reference = samples(mix.picture, false)
+                    val dub = samples(mix.audio, true)
+                    withContext(Dispatchers.Default) { IncluderSync.offsetMs(reference, dub) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Diag.w("Player", "Инклудер · автоподгон недоступен (${e.javaClass.simpleName})")
+                null
+            }
+            if (current?.token != pb.token || !isActive) return@launch
+            if (offset == null) {
+                alignmentStatus = "Нет уверенного совпадения. Попробуйте другую сцену"
+                return@launch
+            }
+            val shift = if (kotlin.math.abs(offset) < 60) 0L else offset
+            alignmentStatus = if (shift == 0L) "Звук совпадает" else "Смещение дорожки ${if (shift > 0) "+" else ""}$shift мс"
+            Diag.i("Player", "Инклудер · $alignmentStatus")
+            val link = separate
+            if (link != null) {
+                link.offsetMs = shift
+                link.follow(true)
+            } else if (shift != 0L && player.playbackState != Player.STATE_ENDED) {
+                startSeparate(pb, shift, player.currentPosition, player.playWhenReady)
+            }
+        }
+    }
+
     private fun prepare(pb: Playback, asHls: Boolean, clip: ShortsClip? = null) {
         // Another video: the phone's decoders are tried first again (not when only its audio changed).
         if ((pb.mix?.picture?.video ?: pb.video).videoUrl != (current?.mix?.picture?.video ?: current?.video)?.videoUrl) renderers.softwareVideo = emptySet()
         val old = current
         previousAudio = if (old != null && old.episodeId == pb.episodeId && (old.mix != null || pb.mix != null) &&
             (old.mix?.audio?.video ?: old.video).videoUrl == (pb.mix?.audio?.video ?: pb.video).videoUrl &&
-            old.selectAudioUrl == pb.selectAudioUrl) player.currentTracks.selectedAudioFormat() else null
+            old.selectAudioUrl == pb.selectAudioUrl) (separate?.audio ?: player).currentTracks.selectedAudioFormat() ?: previousAudio else null
+        val retrySeparate = old?.token == pb.token && separate != null
+        val offset = separate?.offsetMs ?: 0L
+        clearIncluder()
         current = pb
         triedAsHls = asHls
         val mix = pb.mix
+        if (retrySeparate && mix != null) {
+            startSeparate(pb, offset, pb.startPositionMs, pb.resumePlaying)
+            return
+        }
         var source = if (mix == null) {
             mediaSource(pb.video, pb.headers, pb.restrictedClient, pb.mimeType, asHls)
         } else if (mix.audio === mix.picture) {
@@ -469,7 +618,7 @@ class PlayerActivity : ComponentActivity() {
             val audio = mix.audio
             includerSource(
                 mediaSource(picture.video, picture.headers, picture.client, picture.mime, asHls && picture.mime == null, includeAudio = false),
-                mediaSource(audio.video, audio.headers, audio.client, audio.mime, asHls && audio.mime == null, includeText = false),
+                mediaSource(audio.video, audio.headers, audio.client, audio.mime, false, includeText = false),
             )
         }
         val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
@@ -501,7 +650,9 @@ class PlayerActivity : ComponentActivity() {
             .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else mime ?: guessMime(video.videoUrl))
             .setSubtitleConfigurations(subtitles)
             .build()
-        var source: MediaSource = factory.createMediaSource(item)
+        var source: MediaSource = if (!includeText && item.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8) {
+            includerHlsAudio(dataSource, item)
+        } else factory.createMediaSource(item)
         if (includeAudio && video.audioTracks.isNotEmpty()) {
             // Every dub file carries its own name into the player (ExternalAudioSource), so «Аудиодорожка» tells
             // these tracks from the video's own ones and names them without reading how Media3 merged the sources.
@@ -673,6 +824,7 @@ class PlayerActivity : ComponentActivity() {
         saveProgress()
         runCatching { unregisterReceiver(pipReceiver) }
         player.removeListener(listener)
+        clearIncluder()
         player.release()
         super.onDestroy()
     }
@@ -899,6 +1051,18 @@ internal fun Tracks.audioOverride(previous: Format?, url: String?): TrackSelecti
     return null
 }
 
+// A master playlist can omit the muxed audio codec. Inspect a segment before filtering out video.
+internal fun includerHlsAudio(factory: DataSource.Factory, item: MediaItem): MediaSource {
+    val extractor = DefaultHlsExtractorFactory()
+    return HlsMediaSource.Factory(factory).setAllowChunklessPreparation(false)
+        .setExtractorFactory(HlsExtractorFactory { uri, format, captions, timestamps, headers, input, id ->
+            // The TS extractor otherwise actively ignores AAC when CODECS only declares video.
+            val sniff = if (format.codecs != null && MimeTypes.getAudioMediaMimeType(format.codecs) == null)
+                format.buildUpon().setCodecs(null).build() else format
+            extractor.createExtractor(uri, sniff, captions, timestamps, headers, input, id)
+        }).createMediaSource(item)
+}
+
 internal fun includerSource(picture: MediaSource, audio: MediaSource): MediaSource = MergingMediaSource(
     false, false,
     FilteringMediaSource(picture, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)),
@@ -909,6 +1073,9 @@ internal fun Tracks.hasIncluderTracks(): Boolean =
     listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).all { type -> groups.any { it.type == type && it.isSupported } }
 
 interface PlayerActions {
+    val separateAudio: Player? get() = null
+    val syncStatus: String get() = ""
+    fun realign() {}
     fun back()
     fun next()
     fun prev()

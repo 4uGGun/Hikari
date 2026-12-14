@@ -279,6 +279,7 @@ internal fun PanelContent(
             }
         }
         PlayerPanel.Audio -> {
+            val soundPlayer = actions.separateAudio ?: player
             val groups = snapshot.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
             // Tracks that came in a file of their own (the dubs of a torrent, an extension's tracks) carry the mark
             // ExternalAudioSource put on them and name themselves; the rest are the video's own.
@@ -293,10 +294,10 @@ internal fun PanelContent(
             SidePanel(panel.title, onClose) {
                 if (dubs.isEmpty()) {
                     if (groups.isEmpty()) item { PanelHint("Нет дополнительных дорожек") }
-                    trackOptions(groups, player, C.TRACK_TYPE_AUDIO, "Дорожка")
+                    trackOptions(groups, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка")
                     return@SidePanel
                 }
-                trackOptions(if (reopening) ownBefore else own, player, C.TRACK_TYPE_AUDIO, "Дорожка", active = !reopening) {
+                trackOptions(if (reopening) ownBefore else own, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка", active = !reopening) {
                     actions.keepOwnAudio()
                 }
                 // The torrent's dubs in files of their own, in their places: loaded one (chosen), loading, or to load.
@@ -312,7 +313,7 @@ internal fun PanelContent(
                                 subtitle = trackDetails(group.getTrackFormat(0), C.TRACK_TYPE_AUDIO, named = true),
                                 selected = group.isTrackSelected(0),
                                 enabled = group.isTrackSupported(0),
-                                onClick = { selectTrack(player, C.TRACK_TYPE_AUDIO, group, 0) },
+                                onClick = { selectTrack(soundPlayer, C.TRACK_TYPE_AUDIO, group, 0) },
                             )
                             merging -> OptionRow(title = title, subtitle = "Загружается…", selected = true, onClick = {})
                             else -> OptionRow(

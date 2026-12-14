@@ -56,6 +56,9 @@ data class Video(
     // TODO(16): Remove after ext lib bump
     private var videoPageUrl: String = ""
 
+    // Old extensions resolve the stream from url, which the generated data-class copy omits.
+    fun copyForResolution(): Video = copy().also { it.videoPageUrl = videoPageUrl }
+
     // TODO(16): Remove after ext lib bump
     constructor(
         url: String,

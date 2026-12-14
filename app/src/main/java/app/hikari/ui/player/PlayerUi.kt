@@ -209,18 +209,26 @@ class PlaybackSnapshot {
 }
 
 @Composable
-fun rememberPlaybackSnapshot(player: Player): PlaybackSnapshot {
+fun rememberPlaybackSnapshot(player: Player, separateAudio: Player? = null): PlaybackSnapshot {
     val snapshot = remember(player) { PlaybackSnapshot() }
-    DisposableEffect(player) {
+    DisposableEffect(player, separateAudio) {
+        fun update() {
+            snapshot.sync(player)
+            if (separateAudio != null) snapshot.tracks = Tracks(player.currentTracks.groups + separateAudio.currentTracks.groups)
+        }
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
                 if (events.contains(Player.EVENT_RENDERED_FIRST_FRAME)) snapshot.firstFrame = true
-                snapshot.sync(player)
+                update()
             }
         }
-        snapshot.sync(player)
+        update()
         player.addListener(listener)
-        onDispose { player.removeListener(listener) }
+        separateAudio?.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            separateAudio?.removeListener(listener)
+        }
     }
     LaunchedEffect(player) {
         while (true) {
@@ -299,7 +307,7 @@ fun PlayerScreen(
     shortsReady: Boolean = true,
     onShortsSwipe: ((next: Boolean) -> Unit)? = null,
 ) {
-    val snapshot = rememberPlaybackSnapshot(player)
+    val snapshot = rememberPlaybackSnapshot(player, actions.separateAudio)
     var controlsVisible by remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf(initialPanel) }
     var lastPanel by remember { mutableStateOf(initialPanel?.takeIf { it != PlayerPanel.Layout } ?: PlayerPanel.Quality) }

@@ -105,7 +105,8 @@ private class CaptionSink(
 
 /** The source is clipped in episode time. Media3 presents each decoded timestamp in period time. */
 internal suspend fun captionAudio(
-    context: Context, source: MediaSource, startMs: Long, durationMs: Long, wanted: () -> Boolean = { true },
+    context: Context, source: MediaSource, startMs: Long, durationMs: Long, preferred: Format? = null,
+    wanted: () -> Boolean = { true },
 ): FloatArray {
     val pcm = CaptionPcm(durationMs)
     val done = CompletableDeferred<Unit>()
@@ -118,7 +119,9 @@ internal suspend fun captionAudio(
     }
     val player = ExoPlayer.Builder(context, renderers).build()
     try {
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setPreferredAudioLanguage("ru").build()
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setPreferredAudioLanguage(preferred?.language ?: "ru")
+            .apply { preferred?.label?.let { setPreferredAudioLabels(it) } }.build()
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) done.complete(Unit)

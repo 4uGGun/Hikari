@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -128,12 +130,14 @@ internal fun WhereToWatch(
     onOpenPage: () -> Unit,
     onOpenSources: () -> Unit,
     onRetry: () -> Unit,
+    sourceScroll: LazyListState,
     modifier: Modifier = Modifier,
     /** A long press on a source: its page in WebView. */
     onOpenOption: (SourceOption) -> Unit = {},
+    /** Display order only: do not change playback preferences or the merged episodes. */
+    options: List<SourceOption> = state.options,
 ) {
     val search = state.search
-    val options = state.options
     Column(modifier.padding(top = 18.dp).animateContentSize()) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -148,13 +152,19 @@ internal fun WhereToWatch(
                     )
                 }
             }
-            if (search.hasSources && (options.isNotEmpty() || !search.running)) {
-                Text(
-                    "Все источники",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = Hikari.colors.accent,
-                    modifier = Modifier.clip(CircleShape).clickable(onClick = onOpenPicker).padding(horizontal = 10.dp, vertical = 8.dp),
-                )
+            if (search.hasSources) {
+                Row(
+                    Modifier.widthIn(max = 170.dp).clip(CircleShape).clickable(onClick = onOpenPicker)
+                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.Search, null, tint = Hikari.colors.accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Поиск и сортировка", style = MaterialTheme.typography.labelLarge, color = Hikari.colors.accent,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         if (search.running && search.hasSources) {
@@ -169,6 +179,7 @@ internal fun WhereToWatch(
         when {
             options.isNotEmpty() -> {
                 LazyRow(
+                    state = sourceScroll,
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(top = 10.dp),

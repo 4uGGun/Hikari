@@ -9,6 +9,7 @@ import kotlin.math.roundToLong
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.hikari.AppContainer
+import app.hikari.catalog.CatalogMatcher
 import app.hikari.catalog.Shikimori
 import app.hikari.data.db.AnimeEntity
 import app.hikari.data.db.EpisodeEntity
@@ -35,6 +36,7 @@ import app.hikari.source.SourceMissingException
 import app.hikari.util.Diag
 import app.hikari.util.episodeNumberText
 import app.hikari.util.readableMessage
+import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.TimeStamp
@@ -47,6 +49,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,7 +65,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import app.hikari.sources.HikariSource
 
 import okhttp3.OkHttpClient
-import kotlinx.coroutines.withTimeoutOrNull
 
 data class HosterItem(
     val name: String,
@@ -142,6 +145,7 @@ data class PlayerState(
     val awaitingTorrentChoice: Boolean = false,
     val sourceName: String = "",
     val includer: IncluderState = IncluderState(),
+    val includerBrowser: IncluderBrowser = IncluderBrowser(),
 ) {
     internal fun hasOtherVideos(): Boolean {
         if (hosters.any { it.videos == null && it.error == null }) return true
@@ -321,6 +325,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     ) {
         hosterJobs.values.forEach { it.cancel() }
         searchJob?.cancel()
+        browserJob?.cancel()
         mixJob?.cancel()
         hosterJobs.clear()
         failed.clear()
@@ -1052,6 +1057,58 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
     }
 
+    private var browserJob: Job? = null
+
+    /** Browse only the source the viewer picked. A later selection always supersedes the earlier one. */
+    fun browseIncluder(request: IncluderRequest) {
+        val s = _state.value
+        val current = s.episode ?: return
+        if (shortsMode || s.playback == null) return
+        val next = s.includerBrowser.begin(request, s.animeTitle) ?: return
+        browserJob?.cancel()
+        if (request == IncluderRequest.Sources) loadAllHosters()
+        _state.update { it.copy(includerBrowser = next) }
+        if (!next.loading) return
+        val entry = anime
+        browserJob = viewModelScope.launch {
+            val result = try {
+                withHardTimeout(45_000) { loadIncluderBrowser(next, s, current, entry) }
+            } catch (_: TimeoutCancellationException) {
+                next.copy(loading = false, error = "Источник не ответил вовремя")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                next.copy(loading = false, error = e.readableMessage())
+            }
+            ensureActive()
+            _state.update {
+                if (it.episode?.id == current.id && it.includerBrowser == next) it.copy(includerBrowser = result) else it
+            }
+        }
+    }
+
+    private suspend fun loadIncluderBrowser(
+        next: IncluderBrowser, s: PlayerState, current: EpisodeEntity, entry: AnimeEntity?,
+    ): IncluderBrowser {
+        if (next.step == IncluderStep.Sources) {
+            c.sources.awaitReady()
+            val available = includerSources(c.sources.catalogueSources(), s.sourceId, c.settings.current)
+            return next.copy(sources = available, loading = false)
+        }
+        val id = requireNotNull(next.sourceId)
+        val src = c.sources.get(id) as? AnimeCatalogueSource ?: throw SourceMissingException(id)
+        if (id.toString() in c.settings.current.hiddenSources) error("Источник скрыт")
+        return next.fetch(src, current) {
+            val catalogId = entry?.let { malIdOf(it) }
+            if (src is HikariSource && catalogId != null) {
+                val detail = includerAttempt(2_000) { c.shikimori.details(catalogId) }
+                val names = detail?.let { CatalogMatcher.Names.of(it) }
+                    ?: CatalogMatcher.Names.ofTitle(s.animeTitle)
+                src.findTitle(catalogId, names, detail)
+            } else null
+        }
+    }
+
     private var searchJob: Job? = null
     private var mixJob: Job? = null
     private var rememberedPair: IncluderPair? = null
@@ -1155,28 +1212,46 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     private suspend fun restorePair(pb: Playback): IncluderMix? {
         val pair = rememberedPair ?: return null
         val s = _state.value.copy(playback = pb)
-        val other = setOf(pair.audio.sourceId, pair.picture.sourceId) - s.sourceId
+        val selections = listOf(pair.audio, pair.picture)
+        val automatic = selections.filter { it.manualTitle == null }.map { it.sourceId }.toSet()
+        val other = automatic - s.sourceId
         _state.update { it.copy(status = "Инклудер · ищем серию…") }
         val restored = try {
             withTimeoutOrNull(25_000) {
                 loadAllHosters()
+                // Fetch a manually selected season independently, even on the current provider.
+                // This overlaps the automatic search without ever substituting its matches.
+                val manualJobs = selections.filter { it.manualTitle != null }
+                    .distinctBy { it.sourceId to it.titleUrl }.map { old ->
+                        async {
+                            val src = c.sources.get(old.sourceId) as? AnimeCatalogueSource ?: return@async emptyList<IncluderChoice>()
+                            if (src.id.toString() in c.settings.current.hiddenSources) return@async emptyList()
+                            withHardTimeout(25_000) { restoreManualChoices(src, old, requireNotNull(s.episode)) }
+                        }
+                    }
                 if (other.isNotEmpty()) searchForPair(s, other)
-                if (pair.audio.sourceId == s.sourceId || pair.picture.sourceId == s.sourceId) {
+                if (s.sourceId in automatic) {
                     withTimeoutOrNull(4_000) {
                         state.first { candidate ->
                             val local = candidate.copy(playback = pb).localChoices()
                             candidate.hosters.none { it.loading } ||
-                                ((pair.audio.sourceId != s.sourceId || local.restore(pair.audio, true) != null) &&
-                                    (pair.picture.sourceId != s.sourceId || local.restore(pair.picture, false) != null))
+                                ((pair.audio.sourceId != s.sourceId || pair.audio.manualTitle != null || local.restore(pair.audio, true) != null) &&
+                                    (pair.picture.sourceId != s.sourceId || pair.picture.manualTitle != null || local.restore(pair.picture, false) != null))
                         }
                     }
                 }
                 val now = _state.value.copy(playback = pb)
                 val pool = now.localChoices() + now.includer.options
-                val a = pool.restore(pair.audio, true) ?: return@withTimeoutOrNull null
-                val v = pool.restore(pair.picture, false) ?: return@withTimeoutOrNull null
+                val manual = manualJobs.awaitAll().flatten()
+                fun choicesFor(old: IncluderChoice) = if (old.manualTitle == null) pool else manual
+                val a = choicesFor(pair.audio).restore(pair.audio, true) ?: return@withTimeoutOrNull null
+                val v = choicesFor(pair.picture).restore(pair.picture, false) ?: return@withTimeoutOrNull null
                 preparePair(IncluderPair(a, v, true), pb)
             }
+        } catch (_: TimeoutCancellationException) {
+            // A provider can have its own shorter timeout. Keep the original video available.
+            currentCoroutineContext().ensureActive()
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -1194,7 +1269,8 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         mixJob = viewModelScope.launch {
             _state.update { it.copy(status = "Инклудер · подключаем потоки…") }
             var issue = "Не удалось подключить поток. Попробуйте другой источник"
-            val next = pair?.let { preparePair(it, pb) { message -> issue = message } }
+            val checked = pair?.let { it.copy(remember = it.remember && it.audio.canRemember && it.picture.canRemember) }
+            val next = checked?.let { preparePair(it, pb) { message -> issue = message } }
             if (_state.value.playback?.token != pb.token) return@launch
             if (pair != null && next == null) {
                 _state.update { it.copy(status = null) }
@@ -1202,7 +1278,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
                 releaseExtraTorrents()
                 return@launch
             }
-            rememberedPair = pair?.takeIf { it.remember }
+            rememberedPair = checked?.takeIf { it.remember }
             val (ms, playing) = position()
             switchMix(pb, next, ms, playing)
         }

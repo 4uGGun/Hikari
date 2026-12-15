@@ -13,9 +13,12 @@ import app.hikari.ui.browse.languageEnabled
 import app.hikari.ui.details.SourceFinder
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.FetchType
+import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -32,6 +35,10 @@ data class IncluderChoice(
     val sourceId: Long, val sourceName: String, val titleUrl: String, val host: String,
     val dub: String, val dubKey: String, val height: Int, val video: Video,
     val original: Boolean = false,
+    /** Re-open this exact title/season for the next episode, never the old stream URL. */
+    val manualTitle: SAnime? = null,
+    val manualEpisode: String? = null,
+    val canRemember: Boolean = true,
 ) {
     val quality get() = VideoChoices.qualityLabel(height)
     val torrent get() = TorrServerClient.isTorrent(video.videoUrl) || HikariSource.isPackageTorrent(video.videoUrl)
@@ -77,8 +84,12 @@ internal fun List<IncluderChoice>.restore(old: IncluderChoice, audio: Boolean): 
         .thenBy { it.host == old.host }.thenBy { it.dubKey == old.dubKey })
 }
 
-private suspend fun <T> attempt(block: suspend () -> T): T? = try {
-    withTimeoutOrNull(25_000) { block() }
+/** A provider may set a shorter timeout. Its failure must not cancel other releases or hosters. */
+internal suspend fun <T> includerAttempt(timeoutMs: Long = 25_000, block: suspend () -> T): T? = try {
+    withTimeoutOrNull(timeoutMs) { block() }
+} catch (_: TimeoutCancellationException) {
+    currentCoroutineContext().ensureActive()
+    null
 } catch (e: CancellationException) {
     throw e
 } catch (_: Exception) {
@@ -91,7 +102,7 @@ internal suspend fun searchIncluder(
 ) = coroutineScope {
     val ep = state.episode ?: return@coroutineScope
     val finder = SourceFinder(c, this)
-    val info = catalogId?.let { id -> attempt { withTimeoutOrNull(3500) { c.shikimori.details(id) } } }
+    val info = catalogId?.let { id -> includerAttempt(3_500) { c.shikimori.details(id) } }
     val stored = CatalogMatcher.Names.ofTitle(state.animeTitle)
     val names = info?.let {
         val catalog = CatalogMatcher.Names.of(it)
@@ -106,28 +117,28 @@ internal suspend fun searchIncluder(
     }.forEach { src ->
         launch(Dispatchers.IO) {
             gate.withPermit {
-                val found = attempt { finder.findIn(src, names, catalogId, info) }
+                val found = includerAttempt { finder.findIn(src, names, catalogId, info) }
                 ensureActive()
                 if (found == null || found.error != null) {
                     result(emptyList(), true)
                     return@withPermit
                 }
                 for (title in found.matches) {
-                    val entries = attempt {
+                    val entries = includerAttempt {
                         if (title.fetch_type == FetchType.Seasons) {
                             val keys = CatalogMatcher.keys(names)
                             src.getSeasonList(title).filter { CatalogMatcher.matches(it.safeTitle().orEmpty(), keys) }
                         } else listOf(title)
                     } ?: continue
                     for (entry in entries) {
-                        val episodes = attempt { src.getEpisodeList(entry) }
+                        val episodes = includerAttempt { src.getEpisodeList(entry) }
                         if (episodes == null) {
                             result(emptyList(), true)
                             continue
                         }
                         for (episode in matchingEpisodes(ep, state.playlist.size == 1, episodes)) {
                             ensureActive()
-                            val choices = attempt { loadIncluderChoices(src, entry.safeUrl().orEmpty(), episode, servers) }
+                            val choices = includerAttempt { loadIncluderChoices(src, entry.safeUrl().orEmpty(), episode, servers) }
                             ensureActive()
                             result(choices.orEmpty(), choices == null)
                         }
@@ -143,7 +154,7 @@ internal suspend fun loadIncluderChoices(
 ): List<IncluderChoice> = coroutineScope {
     val items = VideoResolver.hosters(src, episode).map { host ->
         async {
-            val list = gate.withPermit { attempt { VideoResolver.videos(src, host) } }
+            val list = gate.withPermit { includerAttempt { VideoResolver.videos(src, host) } }
             HosterItem(VideoResolver.hosterTitle(host), list.orEmpty())
         }
     }.awaitAll()

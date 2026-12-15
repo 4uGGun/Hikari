@@ -76,6 +76,20 @@ class Shikimori(
     suspend fun details(id: Long): CatalogAnime? =
         animes(listOf("ids: ${quote(id.toString())}", "limit: 1", "censored: false"), DETAIL_FIELDS).firstOrNull()
 
+    /**
+     * Dubbing teams credited for this title by Shikimori.rip, in catalogue order. Unlike
+     * `fansubbers`, these are voices, not subtitles. They say nothing about the particular
+     * source, episode or video resolution. Keep this optional lookup off the main details path.
+     */
+    suspend fun voiceovers(id: Long): List<String> = withContext(Dispatchers.IO) {
+        if (id <= 0L) return@withContext emptyList()
+        val anime = get(DEFAULT_MIRROR, "/api/animes/$id")
+        if (anime["id"]?.str()?.toLongOrNull() != id) throw IOException("Неожиданный ответ Shikimori.rip")
+        (anime["fandubbers"] as? JsonArray).orEmpty().mapNotNull { item ->
+            (item as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+        }.distinctBy { it.lowercase() }
+    }
+
     /** Scores of up to 50 titles in one request (sorting the library by score). */
     suspend fun scores(ids: List<Long>): Map<Long, Double> {
         if (ids.isEmpty()) return emptyMap()

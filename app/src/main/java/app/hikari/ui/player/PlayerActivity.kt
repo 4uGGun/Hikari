@@ -259,6 +259,7 @@ class PlayerActivity : ComponentActivity() {
         }
         override fun loadAllHosters() = vm.loadAllHosters()
         override fun findIncluder(refresh: Boolean) = vm.findIncluder(refresh)
+        override fun browseIncluder(request: IncluderRequest) = vm.browseIncluder(request)
         override fun applyIncluder(pair: IncluderPair?) {
             vm.applyIncluder(pair) { player.currentPosition.coerceAtLeast(0) to player.playWhenReady }
         }
@@ -1123,6 +1124,7 @@ interface PlayerActions {
     fun loadHoster(hoster: Int)
     fun loadAllHosters()
     fun findIncluder(refresh: Boolean = false) {}
+    fun browseIncluder(request: IncluderRequest) {}
     fun applyIncluder(pair: IncluderPair?) {}
     fun retry()
     fun refreshLink() = retry()

@@ -44,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import app.hikari.data.db.CategoryEntity
@@ -162,6 +163,66 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     private val manualFinder = SourceFinder(c, viewModelScope)
     val autoFinderState: StateFlow<FinderState> = autoFinder.state
     val manualFinderState: StateFlow<FinderState> = manualFinder.state
+
+    private val watchMetaFlow = MutableStateFlow<Map<Long, WatchMeta>>(emptyMap())
+    internal val watchMetadata = watchMetaFlow.asStateFlow()
+    private val watchMetaLoadingFlow = MutableStateFlow(false)
+    internal val watchMetadataLoading = watchMetaLoadingFlow.asStateFlow()
+    private val watchMetaRequests = mutableSetOf<Long>()
+    private var watchMetaPending = 0
+    private val watchMetaPermits = Semaphore(3)
+    private val catalogVoicesFlow = MutableStateFlow<List<String>>(emptyList())
+    internal val catalogVoices = catalogVoicesFlow.asStateFlow()
+    private val catalogVoicesLoadingFlow = MutableStateFlow(false)
+    internal val catalogVoicesLoading = catalogVoicesLoadingFlow.asStateFlow()
+    private var loadedCatalogVoices = false
+
+    internal fun loadCatalogVoices() {
+        if (loadedCatalogVoices || catalogVoicesLoadingFlow.value) return
+        val anime = state.value.anime ?: return
+        if (anime.source != Shikimori.SOURCE_ID) return
+        val id = Shikimori.idFromUrl(anime.url) ?: return
+        catalogVoicesLoadingFlow.value = true
+        viewModelScope.launch {
+            try {
+                catalogVoicesFlow.value = withContext(Dispatchers.IO) { c.shikimori.voiceovers(id) }
+                loadedCatalogVoices = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Source choices and sorting remain available if the catalogue is offline.
+            } finally {
+                catalogVoicesLoadingFlow.value = false
+            }
+        }
+    }
+
+    internal fun loadWatchMetadata(options: List<SourceOption>) {
+        for (option in options) {
+            if (option.seasons || option.episodes.isEmpty() || !watchMetaRequests.add(option.entryId)) continue
+            watchMetaPending++
+            watchMetaLoadingFlow.value = true
+            viewModelScope.launch {
+                try {
+                    val meta = watchMetaPermits.withPermit {
+                        withContext(Dispatchers.IO) {
+                            val source = c.sources.get(option.sourceId) ?: return@withContext null
+                            val episode = option.episodes.sortedForWatching().first()
+                            withTimeoutOrNull(15_000) { inspectWatchMeta(source, episode) }
+                        }
+                    }
+                    if (meta == null) watchMetaRequests.remove(option.entryId)
+                    else watchMetaFlow.update { it + (option.entryId to meta) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    watchMetaRequests.remove(option.entryId)
+                } finally {
+                    watchMetaLoadingFlow.value = --watchMetaPending > 0
+                }
+            }
+        }
+    }
 
     /** Found sources without their episodes (those come from the database). */
     private val optionsMeta = MutableStateFlow<List<SourceOption>>(emptyList())

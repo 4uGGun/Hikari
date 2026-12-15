@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,7 +25,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -34,14 +40,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hikari.data.safeTitle
@@ -49,6 +57,7 @@ import app.hikari.data.safeUrl
 import app.hikari.ui.components.CoverImage
 import app.hikari.ui.components.DrawableIcon
 import app.hikari.ui.components.EmptyState
+import app.hikari.ui.components.SoftButton
 import app.hikari.ui.components.Tag
 import app.hikari.ui.search.SearchField
 import app.hikari.ui.theme.Hikari
@@ -78,13 +87,18 @@ internal fun SourcePickerSheet(
     onManualSearch: (String) -> Unit,
     onOpenSources: () -> Unit,
     onDismiss: () -> Unit,
+    search: WatchSearchUi,
+    order: WatchOrderUi,
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
     ) {
-        SourcePickerContent(title, auto, manual, options, selected, showAll, onSelect, onShowAll, onPick, onRetry, onManualSearch, onOpenSources)
+        SourcePickerContent(
+            title, auto, manual, options, selected, showAll, onSelect, onShowAll, onPick, onRetry,
+            onManualSearch, onOpenSources, search, order,
+        )
     }
 }
 
@@ -102,49 +116,117 @@ internal fun SourcePickerContent(
     onRetry: () -> Unit,
     onManualSearch: (String) -> Unit,
     onOpenSources: () -> Unit,
+    search: WatchSearchUi = WatchSearchUi(manual.manualQuery ?: title),
+    order: WatchOrderUi = WatchOrderUi(),
 ) {
-    var manualOpen by rememberSaveable { mutableStateOf(manual.started) }
-    var query by rememberSaveable { mutableStateOf(manual.manualQuery ?: title) }
+    val focus = LocalFocusManager.current
+    val listState = rememberLazyListState()
+    val query = search.query
+    val showResults = search.shows(manual)
+    LaunchedEffect(showResults, manual.manualQuery) { listState.scrollToItem(0) }
+    val submit = {
+        val text = query.trim()
+        if (text.isNotEmpty()) {
+            focus.clearFocus()
+            search.onChange(text, true)
+            onManualSearch(text)
+        }
+    }
     Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
-        Text("Где смотреть", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 20.dp))
-        Text(
-            title,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 2.dp),
-        )
+        Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Где смотреть", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+            )
+        }
         if (auto.started && !auto.hasSources) {
             EmptyState(
                 icon = Icons.Rounded.Extension,
                 title = "Нет источников",
-                message = "Серии берутся из ваших источников — модулей Sora и расширений Aniyomi. Добавьте хотя бы один, и тайтл найдётся сам.",
+                message = "Добавьте пакет Hikari, модуль Sora или расширение Aniyomi, чтобы найти серии.",
                 actionLabel = "Открыть источники",
                 onAction = onOpenSources,
             )
             return@Column
         }
-        val total = auto.sources.size
-        Text(
-            searchStatus(SourceSearch(auto.started, !auto.started || auto.running, auto.hasSources, auto.done, total, auto.matched)),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 6.dp),
-        )
-        if (!auto.started || auto.running) {
-            LinearProgressIndicator(
-                progress = { if (total == 0) 0f else auto.done.toFloat() / total },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(3.dp).clip(CircleShape),
-                color = Hikari.colors.accent,
-                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                drawStopIndicator = {},
+        // Keep the search reachable even when many sources are still loading.
+        Row(
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SearchField(
+                value = query,
+                onValueChange = { search.onChange(it, false) },
+                onSearch = submit,
+                placeholder = "Название в источниках…",
+                modifier = Modifier.weight(1f),
             )
+            Spacer(Modifier.width(8.dp))
+            SoftButton("Найти", onClick = submit, enabled = query.isNotBlank(), height = 48.dp)
         }
-        val bySource = options.groupBy { it.sourceId }
-        // A manual pick or another season of a source that the automatic search did not list.
-        val extra = options.filter { o -> auto.sources.none { it.sourceId == o.sourceId } }
-        LazyColumn(Modifier.heightIn(max = 620.dp).padding(top = 6.dp)) {
+        val rows = remember(options, auto.sources, selected, order.active) {
+            pickerSources(options, auto, selected, order.active)
+        }
+        val total = auto.sources.size
+        LazyColumn(Modifier.heightIn(max = 620.dp), state = listState) {
+            if (showResults) {
+                item(key = "manual") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            when {
+                                manual.running -> "Ищем… ${manual.done} из ${manual.sources.size}"
+                                manual.matched == 0 -> "Ничего не найдено"
+                                else -> "Результаты в ${plural(manual.matched, "источнике", "источниках", "источниках")}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { search.onChange(query, false) }) { Text("К источникам") }
+                    }
+                }
+                manual.ordered.filter { it.matches.isNotEmpty() }.forEach { src ->
+                    item(key = "mh_${src.sourceId}") { SourceHeader(src) }
+                    items(src.matches, key = { "mm_${src.sourceId}_${it.safeUrl()}" }) { anime ->
+                        Candidate(anime, src, selected = false) { onPick(src, anime) }
+                    }
+                }
+            }
+            item(key = "sort") { WatchOrderControls(order) }
+            item(key = "status") {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        searchStatus(SourceSearch(auto.started, !auto.started || auto.running, auto.hasSources, auto.done, total, auto.matched)),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (auto.started && !auto.running) {
+                        TextButton(onClick = onRetry) {
+                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Повторить поиск")
+                        }
+                    }
+                }
+                if (!auto.started || auto.running) {
+                    LinearProgressIndicator(
+                        progress = { if (total == 0) 0f else auto.done.toFloat() / total },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(3.dp).clip(CircleShape),
+                        color = Hikari.colors.accent,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        drawStopIndicator = {},
+                    )
+                }
+            }
             if (options.size >= 2) {
                 item(key = "all") {
                     PickerRow(
@@ -161,98 +243,207 @@ internal fun SourcePickerContent(
                     )
                 }
             }
-            items(extra, key = { "x_${it.entryId}" }) { option ->
+            items(rows, key = { it.key }) { (src, option) ->
                 PickerRow(
-                    title = option.name,
-                    status = option.status(),
-                    selected = !showAll && option.entryId == selected,
-                    onClick = { onSelect(option) },
-                    isSora = option.isSora,
-                    icon = { DrawableIcon(option.icon, size = 36.dp, fallbackUrl = option.iconUrl) },
-                )
-            }
-            items(auto.ordered, key = { "s_${it.sourceId}" }) { src ->
-                val found = bySource[src.sourceId].orEmpty()
-                val option = found.firstOrNull { it.entryId == selected } ?: found.firstOrNull()
-                PickerRow(
-                    title = src.name,
+                    title = src?.name ?: requireNotNull(option).name,
                     status = when {
                         option != null -> option.status()
-                        src.loading -> "Ищем…"
-                        src.matches.isNotEmpty() -> "Найдено, загружаем…"
-                        src.error != null -> src.error
+                        src?.loading == true -> "Ищем…"
+                        !src?.matches.isNullOrEmpty() -> "Найдено, загружаем…"
+                        src?.error != null -> src.error
                         else -> "Не найдено"
                     },
+                    details = option?.let(order::describe),
                     selected = option != null && !showAll && option.entryId == selected,
                     onClick = option?.let { { onSelect(it) } },
-                    isSora = src.isSora,
-                    lang = src.lang,
-                    error = option == null && !src.loading && src.error != null,
-                    dim = option == null && !src.loading,
-                    icon = { DrawableIcon(src.icon, size = 36.dp, fallbackUrl = src.iconUrl) },
+                    isSora = src?.isSora ?: (option?.isSora == true),
+                    lang = src?.lang ?: option?.lang,
+                    error = option == null && src?.loading == false && src.error != null,
+                    dim = option == null && src?.loading == false,
+                    icon = {
+                        DrawableIcon(src?.icon ?: option?.icon, size = 36.dp, fallbackUrl = src?.iconUrl ?: option?.iconUrl)
+                    },
                 )
             }
-            item(key = "actions") {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (!manualOpen) {
-                        TextButton(onClick = { manualOpen = true }) {
-                            Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Искать вручную")
-                        }
-                    }
-                    if (auto.started && !auto.running) {
-                        TextButton(onClick = onRetry) {
-                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Повторить поиск")
-                        }
-                    }
-                }
-            }
-            if (manualOpen) {
-                item(key = "manual") {
-                    Column(Modifier.padding(top = 4.dp)) {
-                        Text("Поиск вручную", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 20.dp))
+        }
+    }
+}
+
+/** Entries chosen manually or from a different season may have no automatic search row. */
+internal data class PickerSource(val source: FoundSource?, val option: SourceOption?) {
+    val key: String = source?.let { "s_${it.sourceId}" } ?: "x_${requireNotNull(option).entryId}"
+}
+
+internal fun pickerSources(
+    options: List<SourceOption>,
+    auto: FinderState,
+    selected: Long?,
+    sorted: Boolean,
+): List<PickerSource> {
+    val bySource = options.groupBy { it.sourceId }
+    val automaticIds = auto.sources.mapTo(mutableSetOf()) { it.sourceId }
+    val extra = options.filterNot { it.sourceId in automaticIds }.map { PickerSource(null, it) }
+    val rows = extra + auto.ordered.map { src ->
+        val found = bySource[src.sourceId].orEmpty()
+        PickerSource(src, found.firstOrNull { it.entryId == selected } ?: found.firstOrNull())
+    }
+    if (!sorted) return rows
+    val rank = options.withIndex().associate { it.value.entryId to it.index }
+    return rows.sortedBy { it.option?.let { option -> rank[option.entryId] } ?: Int.MAX_VALUE }
+}
+
+/** Hide stale results as soon as the draft changes. Keep the draft and visibility when reopening. */
+internal data class WatchSearchUi(
+    val query: String,
+    val manualVisible: Boolean = true,
+    val onChange: (String, Boolean) -> Unit = { _, _ -> },
+) {
+    fun shows(manual: FinderState): Boolean =
+        manualVisible && manual.started && query.isNotBlank() && query.trim() == manual.manualQuery
+}
+
+/** UI state only: the chosen priority never changes the preferred source or player settings. */
+internal data class WatchOrderUi(
+    val voice: String? = null,
+    val quality: Int? = null,
+    val voices: List<String> = emptyList(),
+    val metadata: Map<Long, WatchMeta> = emptyMap(),
+    val loading: Boolean = false,
+    val expanded: Boolean = false,
+    val onExpand: (Boolean) -> Unit = {},
+    val onChange: (String?, Int?) -> Unit = { _, _ -> },
+) {
+    val active: Boolean get() = voice != null || quality != null
+
+    fun describe(option: SourceOption): String? {
+        val sample = metadata[option.entryId] ?: return null
+        val voices = if (voice == null) sample.voices else sample.voices.filter { sameVoice(it, voice) }
+        if (voice != null && voices.isEmpty() && sample.voices.isNotEmpty()) {
+            return "Другие озвучки: " + sample.voices.joinToString(", ", limit = 3)
+        }
+        val heights = sample.heightsFor(voice).distinct().sortedDescending()
+        return listOfNotNull(
+            heights.takeIf { it.isNotEmpty() }?.joinToString(", ", limit = 3) { "${it}p" },
+            voices.takeIf { it.isNotEmpty() }?.joinToString(", ", limit = 3),
+        ).joinToString(" · ").ifBlank { null }
+    }
+}
+
+private fun qualityName(value: Int): String = when (value) {
+    -1 -> "Сначала высокое"
+    -2 -> "Сначала низкое"
+    else -> "${value}p"
+}
+
+@Composable
+private fun WatchOrderControls(order: WatchOrderUi) {
+    Column(Modifier.padding(horizontal = 20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).clip(RoundedCornerShape(corner(12)))
+                    .clickable { order.onExpand(!order.expanded) }.heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.FilterList, null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Сортировка", style = MaterialTheme.typography.titleSmall)
+                    if (order.active && !order.expanded) {
                         Text(
-                            "Если тайтл в источнике называется иначе — найдите его сами",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 20.dp),
+                            listOfNotNull(order.voice, order.quality?.let(::qualityName)).joinToString(" · "),
+                            style = MaterialTheme.typography.labelMedium, color = Hikari.colors.accent,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
-                        SearchField(
-                            value = query,
-                            onValueChange = { query = it },
-                            onSearch = { onManualSearch(query) },
-                            placeholder = "Название в источниках…",
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                            autoFocus = !manual.started,
-                        )
-                        if (manual.started) {
-                            Text(
-                                when {
-                                    manual.running -> "Ищем «${manual.manualQuery}»… ${manual.done} из ${manual.sources.size}"
-                                    manual.matched == 0 -> "По запросу «${manual.manualQuery}» ничего не нашлось"
-                                    else -> "Результаты в ${plural(manual.matched, "источнике", "источниках", "источниках")}"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 20.dp),
-                            )
-                        }
                     }
                 }
-                manual.ordered.filter { it.matches.isNotEmpty() }.forEach { src ->
-                    item(key = "mh_${src.sourceId}") { SourceHeader(src) }
-                    items(src.matches, key = { "mm_${src.sourceId}_${it.safeUrl()}" }) { anime ->
-                        Candidate(anime, src, selected = false) {
-                            onPick(src, anime)
-                        }
-                    }
-                }
+                Icon(
+                    if (order.expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    if (order.expanded) "Свернуть" else "Развернуть",
+                )
+            }
+            if (order.active) {
+                TextButton(onClick = { order.onChange(null, null) }) { Text("Сбросить") }
+            }
+        }
+        if (order.expanded) {
+            val heights = remember(order.metadata, order.voice) {
+                order.metadata.values.flatMap { it.heightsFor(order.voice) }.distinct().sortedDescending()
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PriorityMenu(
+                    title = "Озвучка", choice = order.voice, choices = order.voices,
+                    label = { it }, onPick = { order.onChange(it, order.quality) },
+                    modifier = Modifier.weight(1f), loading = order.loading,
+                )
+                PriorityMenu(
+                    title = "Качество", choice = order.quality, choices = listOf(-1, -2) + heights,
+                    label = ::qualityName, onPick = { order.onChange(order.voice, it) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                when {
+                    order.loading -> "Проверяем озвучки и качество по одной серии из каждого источника…"
+                    order.voices.isEmpty() && heights.isEmpty() -> "Источники не указали озвучку и качество. Все варианты остаются доступны."
+                    order.voice != null && order.metadata.values.none { m -> m.voices.any { sameVoice(it, order.voice) } } ->
+                        "Эту озвучку в проверенных сериях не нашли. Другие источники остаются доступны."
+                    order.quality != null && heights.isEmpty() -> "В проверенных сериях качество не указано. Источники без данных остаются в списке."
+                    order.quality != null && order.quality > 0 && order.quality !in heights ->
+                        "В проверенных сериях нет ${order.quality}p. Выше источники с ближайшим качеством."
+                    else -> "Озвучки по данным Shikimori.rip и источников. Совпадения в одной проверенной серии идут первыми. В других сериях варианты могут отличаться."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun <T : Any> PriorityMenu(
+    title: String,
+    choice: T?,
+    choices: List<T>,
+    label: (T) -> String,
+    onPick: (T?) -> Unit,
+    modifier: Modifier = Modifier,
+    loading: Boolean = false,
+) {
+    var open by remember { mutableStateOf(false) }
+    val enabled = choices.isNotEmpty() || choice != null
+    Box(modifier) {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(corner(14)))
+                .background(if (choice == null) MaterialTheme.colorScheme.surfaceContainerHigh else Hikari.colors.soft)
+                .clickable(enabled = enabled) { open = true }.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    choice?.let(label) ?: when {
+                        enabled -> "Без приоритета"
+                        loading -> "Загрузка…"
+                        else -> "Нет данных"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (enabled) Icon(Icons.Rounded.ExpandMore, null, modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.heightIn(max = 320.dp)) {
+            (listOf(null) + choices).forEach { value ->
+                DropdownMenuItem(
+                    text = { Text(value?.let(label) ?: "Без приоритета") },
+                    trailingIcon = { if (value == choice) Icon(Icons.Rounded.Check, "Выбрано", tint = Hikari.colors.accent) },
+                    onClick = {
+                        open = false
+                        onPick(value)
+                    },
+                )
             }
         }
     }
@@ -269,6 +460,7 @@ private fun PickerRow(
     lang: String? = null,
     error: Boolean = false,
     dim: Boolean = false,
+    details: String? = null,
 ) {
     Row(
         Modifier
@@ -298,6 +490,12 @@ private fun PickerRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (details != null) {
+                Text(
+                    details, style = MaterialTheme.typography.bodySmall, color = Hikari.colors.accent,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (selected) {
             Spacer(Modifier.width(8.dp))

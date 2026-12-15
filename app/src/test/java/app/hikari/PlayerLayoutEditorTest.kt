@@ -61,7 +61,7 @@ class PlayerLayoutEditorTest {
             }
         }
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Ещё: 12").assertExists()
+        compose.onNodeWithContentDescription("Ещё: 11").assertExists()
     }
 
     @Test
@@ -73,7 +73,7 @@ class PlayerLayoutEditorTest {
         val after = compose.onNodeWithContentDescription("Видео и качество").fetchSemanticsNode().boundsInRoot.top
         assertTrue("the list did not scroll: $before -> $after", after < before - 50f)
         // Nothing was picked up: the buttons are all still in «Ещё».
-        compose.onNodeWithContentDescription("Ещё: 12").assertExists()
+        compose.onNodeWithContentDescription("Ещё: 11").assertExists()
         compose.onAllNodesWithContentDescription("Озвучка").assertCountEquals(1)
     }
 
@@ -91,7 +91,7 @@ class PlayerLayoutEditorTest {
             up()
         }
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Ещё: 11").assertExists()
+        compose.onNodeWithContentDescription("Ещё: 10").assertExists()
         // Now on the player, in the center (drawn there as a big icon), and no longer in the list.
         val placed = compose.onNodeWithContentDescription("Видео и качество").fetchSemanticsNode().boundsInRoot
         val center = compose.onNodeWithContentDescription("В центре").fetchSemanticsNode().boundsInRoot

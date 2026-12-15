@@ -12,12 +12,20 @@ import app.hikari.data.db.AnimeEntity
 import app.hikari.data.db.EpisodeEntity
 import app.hikari.data.sortedForWatching
 import app.hikari.data.toSAnime
+import app.hikari.data.toSEpisode
+import app.hikari.data.safeTitle
 import app.hikari.source.SourceManager
+import app.hikari.ui.browse.languageEnabled
 import app.hikari.util.Diag
 import app.hikari.util.readableMessage
 import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.delay
@@ -168,8 +176,16 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     internal val watchMetadata = watchMetaFlow.asStateFlow()
     private val watchMetaLoadingFlow = MutableStateFlow(false)
     internal val watchMetadataLoading = watchMetaLoadingFlow.asStateFlow()
-    private val watchMetaRequests = mutableSetOf<Long>()
-    private var watchMetaPending = 0
+    private val watchProgressFlow = MutableStateFlow(WatchMetaProgress())
+    internal val watchMetadataProgress = watchProgressFlow.asStateFlow()
+    private data class WatchKey(val voice: String?, val episodes: List<String>, val seasons: List<String>, val error: String?)
+    private class WatchRun(val key: WatchKey, var done: Boolean = false, var incomplete: Boolean = false)
+    private var watchTargets = emptyList<SourceOption>()
+    private val watchRuns = mutableMapOf<Long, WatchRun>()
+    private val watchJobs = mutableMapOf<Long, Job>()
+    private val watchEpisodeCache = mutableMapOf<Long, MutableMap<String, WatchMeta>>()
+    private val watchCacheSeasons = mutableMapOf<Long, List<String>>()
+    private val watchSeasonCache = mutableMapOf<Pair<Long, String>, List<SEpisode>>()
     private val watchMetaPermits = Semaphore(3)
     private val catalogVoicesFlow = MutableStateFlow<List<String>>(emptyList())
     internal val catalogVoices = catalogVoicesFlow.asStateFlow()
@@ -197,31 +213,142 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
         }
     }
 
-    internal fun loadWatchMetadata(options: List<SourceOption>) {
-        for (option in options) {
-            if (option.seasons || option.episodes.isEmpty() || !watchMetaRequests.add(option.entryId)) continue
-            watchMetaPending++
-            watchMetaLoadingFlow.value = true
-            viewModelScope.launch {
+    internal fun loadWatchMetadata(options: List<SourceOption>, retry: Boolean = false, voice: String? = null) {
+        val hiddenSources = c.settings.current.hiddenSources
+        watchTargets = options.filterNot { it.sourceId.toString() in hiddenSources }.distinctBy { it.entryId }
+        val active = watchTargets.mapTo(mutableSetOf()) { it.entryId }
+        for (id in watchRuns.keys.toList()) if (id !in active) {
+            watchRuns.remove(id)
+            watchJobs.remove(id)?.cancel()
+        }
+        watchMetaFlow.update { values -> values.filterKeys { it in active } }
+        val current = state.value
+        val names = current.catalog?.let { CatalogMatcher.Names.of(it) }
+            ?: CatalogMatcher.Names.ofTitle(current.anime?.title.orEmpty())
+        val target = (current.target ?: current.mergedTarget?.episode)?.episodeNumber?.takeIf { it >= 0f }
+        for (option in watchTargets) {
+            if (option.loading && option.episodes.isEmpty()) continue
+            val id = option.entryId
+            val seasons = if (option.seasons) optionSeasons[id].orEmpty() else emptyList()
+            val key = WatchKey(voice, option.episodes.map { it.url }, seasons.mapNotNull { it.safeUrl() }, option.error)
+            val previous = watchRuns[id]
+            if (previous?.key == key && !(retry && previous.done && previous.incomplete)) continue
+            val run = WatchRun(key)
+            watchRuns[id] = run
+            watchJobs.remove(id)?.cancel()
+            val cache = watchEpisodeCache.getOrPut(id) { linkedMapOf() }
+            if (option.seasons) {
+                if (watchCacheSeasons.put(id, key.seasons) != key.seasons) cache.clear()
+            } else {
+                if (watchCacheSeasons.remove(id) != null) cache.clear()
+                cache.keys.retainAll(key.episodes.toSet())
+            }
+            publishWatchMeta(id, cache.values)
+            if (voice != null && cache.values.any { it.hasVoice(voice) }) {
+                run.done = true
+                continue
+            }
+            if (option.episodes.isEmpty() && (!option.seasons || seasons.isEmpty())) {
+                run.done = true
+                run.incomplete = option.error != null || option.seasons
+                if (retry && run.incomplete) {
+                    viewModelScope.launch(Dispatchers.IO) { loadOption(id, force = true) }
+                }
+                continue
+            }
+            val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val meta = watchMetaPermits.withPermit {
-                        withContext(Dispatchers.IO) {
-                            val source = c.sources.get(option.sourceId) ?: return@withContext null
-                            val episode = option.episodes.sortedForWatching().first()
-                            withTimeoutOrNull(15_000) { inspectWatchMeta(source, episode) }
+                    val answered = watchMetaPermits.withPermit {
+                        withTimeoutOrNull(24_000) {
+                            val source = c.sources.get(option.sourceId) ?: return@withTimeoutOrNull false
+                            val candidates = if (option.seasons) {
+                                val keys = CatalogMatcher.keys(names)
+                                val season = seasons.singleOrNull { candidate ->
+                                    candidate.safeTitle()?.let { CatalogMatcher.matches(it, keys) } == true
+                                } ?: return@withTimeoutOrNull false
+                                val seasonUrl = season.safeUrl() ?: return@withTimeoutOrNull false
+                                val seasonKey = id to seasonUrl
+                                watchSeasonCache[seasonKey] ?: withContext(Dispatchers.IO) {
+                                    source.getEpisodeList(season)
+                                }.also { watchSeasonCache[seasonKey] = it }
+                            } else {
+                                withContext(Dispatchers.Default) { option.episodes.sortedForWatching().map { it.toSEpisode() } }
+                            }
+                            val ordered = candidates.filter { it.safeUrl() != null }
+                                .distinctBy { it.safeUrl() }
+                                .let { list ->
+                                    if (target == null) list else list.sortedBy { episode ->
+                                        episode.episode_number.takeIf { it >= 0 }?.let { kotlin.math.abs(it - target) }
+                                            ?: Float.MAX_VALUE
+                                    }
+                                }
+                            val needed = if (voice == null) ordered.take(1) else ordered
+                            val unchecked = needed.filter { it.safeUrl()?.let(cache::get)?.complete != true }
+                                .let { list -> if (retry) list.sortedBy { it.safeUrl()?.let(cache::containsKey) == true } else list }
+                            for (episode in unchecked.take(if (voice == null) 1 else 8)) {
+                                val url = episode.safeUrl() ?: continue
+                                val knownVoices = catalogVoicesFlow.value + listOfNotNull(voice)
+                                val result = try {
+                                    withTimeoutOrNull(9_000) {
+                                        withContext(Dispatchers.IO) { inspectWatchMeta(source, episode, knownVoices) }
+                                    }
+                                } catch (_: TimeoutCancellationException) {
+                                    currentCoroutineContext().ensureActive()
+                                    null
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (watchRuns[id] !== run) return@withTimeoutOrNull false
+                                val before = cache[url]
+                                cache[url] = when {
+                                    result == null -> before ?: WatchMeta(complete = false)
+                                    before != null && !result.complete -> listOf(before, result).mergedWatchMeta()
+                                    else -> result
+                                }
+                                publishWatchMeta(id, cache.values)
+                                if (voice != null && cache[url]?.hasVoice(voice) == true) return@withTimeoutOrNull true
+                            }
+                            needed.all { it.safeUrl()?.let(cache::get)?.complete == true }
                         }
                     }
-                    if (meta == null) watchMetaRequests.remove(option.entryId)
-                    else watchMetaFlow.update { it + (option.entryId to meta) }
+                    run.incomplete = answered != true
+                } catch (_: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    run.incomplete = true
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    watchMetaRequests.remove(option.entryId)
+                    run.incomplete = true
                 } finally {
-                    watchMetaLoadingFlow.value = --watchMetaPending > 0
+                    if (watchRuns[id] === run) {
+                        run.done = true
+                        watchJobs.remove(id)
+                        publishWatchProgress()
+                    }
                 }
             }
+            watchJobs[id] = job
+            job.start()
         }
+        publishWatchProgress()
+    }
+
+    private fun publishWatchMeta(id: Long, metadata: Collection<WatchMeta>) {
+        watchMetaFlow.update { old ->
+            if (metadata.isEmpty()) old - id else old + (id to metadata.mergedWatchMeta())
+        }
+    }
+
+    private fun publishWatchProgress() {
+        val tracked = watchTargets.map { watchRuns[it.entryId] }
+        watchMetaLoadingFlow.value = watchJobs.isNotEmpty()
+        watchProgressFlow.value = WatchMetaProgress(
+            completed = tracked.count { it?.done == true },
+            total = tracked.size,
+            incomplete = tracked.count { it?.done == true && it.incomplete },
+        )
     }
 
     /** Found sources without their episodes (those come from the database). */
@@ -236,6 +363,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     /** Entries whose details and episodes were already loaded while this page is open. */
     private val refreshedEntries = ConcurrentHashMap.newKeySet<Long>()
     private val optionSeasons = ConcurrentHashMap<Long, List<SAnime>>()
+    private val loadingOptions = ConcurrentHashMap.newKeySet<Long>()
     private val loadPermits = Semaphore(3)
     private var autoLinkDone = false
     private val autoLinkLock = Mutex()
@@ -261,8 +389,10 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
 
     private val baseState: Flow<DetailsState> = combine(animeFlow, linkedFlow, episodesFlow, extra, c.sources.entries) { anime, linked, episodes, ex, sources ->
         val isCatalog = anime?.source == Shikimori.SOURCE_ID
-        val owner = if (isCatalog) linked else anime
-        val ordered = episodes.sortedForWatching()
+        val currentLink = linked?.takeIf { it.id == anime?.linkedAnimeId }
+        val owner = if (isCatalog) currentLink else anime
+        // These Room flows can update one after another during a source change.
+        val ordered = episodes.filter { it.animeId == owner?.id }.sortedForWatching()
         val display = if (owner?.sortDescending == true) ordered.reversed() else ordered
         val (target, resume) = watchTarget(ordered, c.settings.current.markSeenPercent / 100f)
         val entry = owner?.let { sources[it.source] }
@@ -281,7 +411,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
             error = ex.error,
             target = target,
             targetIsResume = resume,
-            seenCount = episodes.count { it.seen },
+            seenCount = ordered.count { it.seen },
             accent = ex.accent,
             catalog = ex.catalog,
             external = ex.external,
@@ -290,7 +420,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
             titles = ex.titles,
             guideReady = ex.guideReady,
             scoreSource = c.settings.current.scoreSource,
-            linked = linked,
+            linked = currentLink,
             linkedIcon = if (isCatalog) entry?.icon else null,
             linkedIconUrl = if (isCatalog) entry?.iconUrl else null,
             linkedIsSora = isCatalog && entry?.isSora == true,
@@ -620,9 +750,14 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
         if (ids.isEmpty()) return
         withContext(Dispatchers.IO) {
             c.sources.awaitReady()
+            val settings = c.settings.current
             val restored = ids.mapNotNull { id ->
                 val entry = c.library.animeDao.get(id) ?: return@mapNotNull null
                 val source = c.sources.entry(entry.source) ?: return@mapNotNull null
+                val sourceKey = entry.source.toString()
+                if (sourceKey in settings.hiddenSources ||
+                    (sourceKey !in settings.pinnedSources && !languageEnabled(source.source.lang, settings.languages))
+                ) return@mapNotNull null
                 val seasons = entry.fetchType == AnimeEntity.FETCH_SEASONS
                 val cached = !seasons && c.library.episodeDao.forAnime(id).isNotEmpty()
                 SourceOption(
@@ -638,6 +773,9 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
                 )
             }
             optionsMeta.update { cur -> cur + restored.filter { r -> cur.none { it.entryId == r.entryId } } }
+            restored.filter { it.loading }.forEach { option ->
+                viewModelScope.launch(Dispatchers.IO) { loadOption(option.entryId) }
+            }
         }
     }
 
@@ -685,26 +823,43 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
         optionsMeta.update { list -> list.map { if (it.entryId == id) block(it) else it } }
 
     /** Episodes (or seasons) of a found source, unless they were just loaded. */
-    private suspend fun loadOption(id: Long) {
-        if (id in refreshedEntries) {
-            val entry = c.library.animeDao.get(id)
-            updateOption(id) { it.copy(loading = false, seasons = entry?.fetchType == AnimeEntity.FETCH_SEASONS) }
-            return
-        }
-        loadPermits.withPermit {
-            val entry = c.library.animeDao.get(id) ?: return
-            try {
-                val seasons = loadEntry(entry, manual = false).first
-                updateOption(id) { it.copy(loading = false, seasons = seasons != null, error = null) }
-                if (seasons != null && c.library.animeDao.get(animeId)?.linkedAnimeId == id) {
-                    extra.update { it.copy(seasons = seasons) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Diag.w(TAG, "${entry.title}: ${e.message}")
-                updateOption(id) { it.copy(loading = false, error = e.readableMessage()) }
+    private suspend fun loadOption(id: Long, force: Boolean = false) {
+        if (!loadingOptions.add(id)) return
+        try {
+            if (force) updateOption(id) { it.copy(loading = true, error = null) }
+            if (!force && id in refreshedEntries) {
+                val entry = c.library.animeDao.get(id)
+                updateOption(id) { it.copy(loading = false, seasons = entry?.fetchType == AnimeEntity.FETCH_SEASONS) }
+                return
             }
+            loadPermits.withPermit {
+                val entry = c.library.animeDao.get(id)
+                if (entry == null) {
+                    updateOption(id) { it.copy(loading = false, error = "Источник недоступен") }
+                    return
+                }
+                try {
+                    val result = withTimeoutOrNull(24_000) { loadEntry(entry, manual = false) }
+                        ?: throw java.io.IOException("Источник не ответил вовремя")
+                    val seasons = result.first
+                    updateOption(id) { it.copy(loading = false, seasons = seasons != null, error = null) }
+                    if (seasons != null && c.library.animeDao.get(animeId)?.linkedAnimeId == id) {
+                        extra.update { it.copy(seasons = seasons) }
+                    }
+                } catch (_: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    refreshedEntries.remove(id)
+                    updateOption(id) { it.copy(loading = false, error = "Источник не ответил вовремя") }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    refreshedEntries.remove(id)
+                    Diag.w(TAG, "${entry.title}: ${e.message}")
+                    updateOption(id) { it.copy(loading = false, error = e.readableMessage()) }
+                }
+            }
+        } finally {
+            loadingOptions.remove(id)
         }
     }
 

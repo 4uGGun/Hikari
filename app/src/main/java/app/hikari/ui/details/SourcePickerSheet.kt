@@ -123,7 +123,8 @@ internal fun SourcePickerContent(
     val listState = rememberLazyListState()
     val query = search.query
     val showResults = search.shows(manual)
-    LaunchedEffect(showResults, manual.manualQuery) { listState.scrollToItem(0) }
+    val filter = order.filterStatus(auto, options)
+    LaunchedEffect(showResults, manual.manualQuery, order.voice) { listState.scrollToItem(0) }
     val submit = {
         val text = query.trim()
         if (text.isNotEmpty()) {
@@ -166,8 +167,8 @@ internal fun SourcePickerContent(
             Spacer(Modifier.width(8.dp))
             SoftButton("Найти", onClick = submit, enabled = query.isNotBlank(), height = 48.dp)
         }
-        val rows = remember(options, auto.sources, selected, order.active) {
-            pickerSources(options, auto, selected, order.active)
+        val rows = remember(options, auto.sources, selected, order.active, filter != null) {
+            pickerSources(options, auto, selected, order.active, confirmedOnly = filter != null)
         }
         val total = auto.sources.size
         LazyColumn(Modifier.heightIn(max = 620.dp), state = listState) {
@@ -190,21 +191,39 @@ internal fun SourcePickerContent(
                         TextButton(onClick = { search.onChange(query, false) }) { Text("К источникам") }
                     }
                 }
-                manual.ordered.filter { it.matches.isNotEmpty() }.forEach { src ->
-                    item(key = "mh_${src.sourceId}") { SourceHeader(src) }
-                    items(src.matches, key = { "mm_${src.sourceId}_${it.safeUrl()}" }) { anime ->
-                        Candidate(anime, src, selected = false) { onPick(src, anime) }
+                if (filter != null && manual.matched > 0) {
+                    item(key = "manual_unchecked") {
+                        Column(Modifier.padding(horizontal = 20.dp)) {
+                            Text(
+                                "Для результатов ручного поиска озвучка не проверена.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = { order.onChange(null, order.quality) }) { Text("Показать без фильтра") }
+                        }
+                    }
+                } else if (filter == null) {
+                    manual.ordered.filter { it.matches.isNotEmpty() }.forEach { src ->
+                        item(key = "mh_${src.sourceId}") { SourceHeader(src) }
+                        items(src.matches, key = { "mm_${src.sourceId}_${it.safeUrl()}" }) { anime ->
+                            Candidate(anime, src, selected = false) { onPick(src, anime) }
+                        }
                     }
                 }
             }
             item(key = "sort") { WatchOrderControls(order) }
             item(key = "status") {
+                if (filter != null) {
+                    VoiceFilterNotice(filter, onRetry = order.onRetry)
+                    return@item
+                }
                 Row(
                     Modifier.fillMaxWidth().padding(start = 20.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        searchStatus(SourceSearch(auto.started, !auto.started || auto.running, auto.hasSources, auto.done, total, auto.matched)),
+                        (if (showResults) "Автопоиск: " else "") +
+                            searchStatus(SourceSearch(auto.started, !auto.started || auto.running, auto.hasSources, auto.done, total, auto.matched)),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -227,7 +246,7 @@ internal fun SourcePickerContent(
                     )
                 }
             }
-            if (options.size >= 2) {
+            if (filter == null && options.size >= 2) {
                 item(key = "all") {
                     PickerRow(
                         title = "Все источники вместе",
@@ -254,6 +273,7 @@ internal fun SourcePickerContent(
                         else -> "Не найдено"
                     },
                     details = option?.let(order::describe),
+                    modifier = if (filter != null) Modifier.animateItem(fadeOutSpec = null) else Modifier,
                     selected = option != null && !showAll && option.entryId == selected,
                     onClick = option?.let { { onSelect(it) } },
                     isSora = src?.isSora ?: (option?.isSora == true),
@@ -279,12 +299,15 @@ internal fun pickerSources(
     auto: FinderState,
     selected: Long?,
     sorted: Boolean,
+    confirmedOnly: Boolean = false,
 ): List<PickerSource> {
     val bySource = options.groupBy { it.sourceId }
     val automaticIds = auto.sources.mapTo(mutableSetOf()) { it.sourceId }
     val extra = options.filterNot { it.sourceId in automaticIds }.map { PickerSource(null, it) }
-    val rows = extra + auto.ordered.map { src ->
+    val rows = extra + auto.ordered.mapNotNull { src ->
         val found = bySource[src.sourceId].orEmpty()
+        // The finder contains every installed source. Never resurrect an unconfirmed row.
+        if (confirmedOnly && found.isEmpty()) return@mapNotNull null
         PickerSource(src, found.firstOrNull { it.entryId == selected } ?: found.firstOrNull())
     }
     if (!sorted) return rows
@@ -309,23 +332,104 @@ internal data class WatchOrderUi(
     val voices: List<String> = emptyList(),
     val metadata: Map<Long, WatchMeta> = emptyMap(),
     val loading: Boolean = false,
+    val catalogLoading: Boolean = false,
+    val progress: WatchMetaProgress = WatchMetaProgress(),
+    val onRetry: () -> Unit = {},
     val expanded: Boolean = false,
     val onExpand: (Boolean) -> Unit = {},
     val onChange: (String?, Int?) -> Unit = { _, _ -> },
 ) {
     val active: Boolean get() = voice != null || quality != null
 
+    fun filterStatus(auto: FinderState, confirmed: List<SourceOption>): VoiceFilterStatus? {
+        if (voice.isNullOrBlank()) return null
+        return VoiceFilterStatus(
+            voice = voice,
+            count = confirmed.distinctBy { it.sourceId }.size,
+            progress = progress,
+            checking = loading || !auto.started || auto.running || progress.completed < progress.total,
+            sourceErrors = auto.sources.any { it.error != null },
+        )
+    }
+
     fun describe(option: SourceOption): String? {
         val sample = metadata[option.entryId] ?: return null
         val voices = if (voice == null) sample.voices else sample.voices.filter { sameVoice(it, voice) }
-        if (voice != null && voices.isEmpty() && sample.voices.isNotEmpty()) {
-            return "Другие озвучки: " + sample.voices.joinToString(", ", limit = 3)
-        }
+        if (voice != null && voices.isEmpty()) return null
         val heights = sample.heightsFor(voice).distinct().sortedDescending()
         return listOfNotNull(
             heights.takeIf { it.isNotEmpty() }?.joinToString(", ", limit = 3) { "${it}p" },
             voices.takeIf { it.isNotEmpty() }?.joinToString(", ", limit = 3),
         ).joinToString(" · ").ifBlank { null }
+    }
+}
+
+/** The filter is about availability in sampled episodes, never a request to change the player's track. */
+internal data class VoiceFilterStatus(
+    val voice: String,
+    val count: Int,
+    val progress: WatchMetaProgress,
+    val checking: Boolean,
+    val sourceErrors: Boolean,
+) {
+    val partial: Boolean get() = progress.incomplete > 0 || sourceErrors
+    val title: String get() = when {
+        checking && count == 0 -> "Ищем озвучку «$voice»…"
+        checking -> "Нашли «$voice»: $count. Ищем дальше…"
+        count > 0 -> "Озвучка «$voice» · найдено: $count"
+        partial && progress.completed <= progress.incomplete -> "Не удалось проверить озвучки"
+        partial -> "Озвучка «$voice» пока не подтверждена"
+        progress.total == 0 -> "Нет серий для проверки"
+        else -> "Озвучка «$voice» не найдена в проверенных сериях"
+    }
+}
+
+@Composable
+internal fun VoiceFilterNotice(
+    status: VoiceFilterStatus,
+    onRetry: () -> Unit,
+    onClear: (() -> Unit)? = null,
+) {
+    val progress = status.progress
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = if (onClear == null) 20.dp else 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(status.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+            if (onClear != null) TextButton(onClick = onClear) { Text("Снять фильтр") }
+        }
+        if (status.checking) {
+            val bar = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape)
+            if (progress.completed in 1 until progress.total) {
+                LinearProgressIndicator(
+                    progress = { progress.completed.toFloat() / progress.total },
+                    modifier = bar, color = Hikari.colors.accent, drawStopIndicator = {},
+                )
+            } else {
+                LinearProgressIndicator(modifier = bar, color = Hikari.colors.accent)
+            }
+        }
+        if (progress.total > 0) {
+            Text(
+                "Проверено: ${progress.completed} из ${progress.total}",
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (status.count > 0) {
+            Text(
+                "Озвучка есть хотя бы в одной серии. Дорожку выбираете в плеере.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (status.partial && !status.checking) {
+            Text("Не все варианты удалось проверить", style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = onRetry) {
+                Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Повторить проверку")
+            }
+        }
     }
 }
 
@@ -373,7 +477,8 @@ private fun WatchOrderControls(order: WatchOrderUi) {
                 PriorityMenu(
                     title = "Озвучка", choice = order.voice, choices = order.voices,
                     label = { it }, onPick = { order.onChange(it, order.quality) },
-                    modifier = Modifier.weight(1f), loading = order.loading,
+                    modifier = Modifier.weight(1f), loading = order.loading || order.catalogLoading,
+                    defaultLabel = "Все озвучки",
                 )
                 PriorityMenu(
                     title = "Качество", choice = order.quality, choices = listOf(-1, -2) + heights,
@@ -383,14 +488,15 @@ private fun WatchOrderControls(order: WatchOrderUi) {
             }
             Text(
                 when {
-                    order.loading -> "Проверяем озвучки и качество по одной серии из каждого источника…"
-                    order.voices.isEmpty() && heights.isEmpty() -> "Источники не указали озвучку и качество. Все варианты остаются доступны."
-                    order.voice != null && order.metadata.values.none { m -> m.voices.any { sameVoice(it, order.voice) } } ->
-                        "Эту озвучку в проверенных сериях не нашли. Другие источники остаются доступны."
-                    order.quality != null && heights.isEmpty() -> "В проверенных сериях качество не указано. Источники без данных остаются в списке."
+                    order.voice != null ->
+                        "Проверка начинается с ближайшей к вашему прогрессу серии."
+                    order.loading -> "Проверяем озвучки и качество в источниках…"
+                    order.catalogLoading -> "Загружаем список озвучек с Shikimori.rip…"
+                    order.voices.isEmpty() && heights.isEmpty() -> "Источники не указали озвучку и качество."
+                    order.quality != null && heights.isEmpty() -> "В проверенных сериях качество не указано."
                     order.quality != null && order.quality > 0 && order.quality !in heights ->
                         "В проверенных сериях нет ${order.quality}p. Выше источники с ближайшим качеством."
-                    else -> "Озвучки по данным Shikimori.rip и источников. Совпадения в одной проверенной серии идут первыми. В других сериях варианты могут отличаться."
+                    else -> "Озвучки с Shikimori.rip и из источников. Выберите студию, чтобы оставить только подтверждённые варианты."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -409,6 +515,7 @@ private fun <T : Any> PriorityMenu(
     onPick: (T?) -> Unit,
     modifier: Modifier = Modifier,
     loading: Boolean = false,
+    defaultLabel: String = "Без приоритета",
 ) {
     var open by remember { mutableStateOf(false) }
     val enabled = choices.isNotEmpty() || choice != null
@@ -423,7 +530,7 @@ private fun <T : Any> PriorityMenu(
                 Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                     choice?.let(label) ?: when {
-                        enabled -> "Без приоритета"
+                        enabled -> defaultLabel
                         loading -> "Загрузка…"
                         else -> "Нет данных"
                     },
@@ -437,7 +544,7 @@ private fun <T : Any> PriorityMenu(
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.heightIn(max = 320.dp)) {
             (listOf(null) + choices).forEach { value ->
                 DropdownMenuItem(
-                    text = { Text(value?.let(label) ?: "Без приоритета") },
+                    text = { Text(value?.let(label) ?: defaultLabel) },
                     trailingIcon = { if (value == choice) Icon(Icons.Rounded.Check, "Выбрано", tint = Hikari.colors.accent) },
                     onClick = {
                         open = false
@@ -461,9 +568,10 @@ private fun PickerRow(
     error: Boolean = false,
     dim: Boolean = false,
     details: String? = null,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(corner(16)))

@@ -102,7 +102,7 @@ class IncluderTest {
         assertNotEquals(state.localChoices().single().dubKey, option.dubKey)
     }
 
-    @Test fun panelKeepsCurrentAudioAndAppliesOnlyOnConfirmation() {
+    @Test fun bestForChosenSourceKeepsOriginalAudioAndDoesNotUseAnotherPluginsMaximum() {
         var selected: IncluderPair? = null
         val actions = object : PlayerActions {
             override fun applyIncluder(pair: IncluderPair?) { selected = pair }
@@ -120,16 +120,23 @@ class IncluderTest {
             override fun setSubtitleScale(scale: Float) = Unit
             override var brightness: Float = -1f
         }
-        compose.setContent { HikariTheme(AppSettings()) { IncluderPanel(state, actions) {} } }
-        compose.onNodeWithText("Видео").performClick()
-        compose.onNodeWithText("2160p").performClick()
+        val other = second.copy(sourceId = 3, sourceName = "Плагин C", height = 4320,
+            video = Video("https://c.example/7.mp4", "Original 4320p", 4320))
+        val sources = listOf(second, other).map { IncluderSource(it.sourceId, it.sourceName, loading = false) }
+        val current = state.copy(includer = IncluderState(options = listOf(second, other), sources = sources, searched = true))
+        compose.setContent {
+            HikariTheme(AppSettings()) {
+                OtherSourcePanel(current, actions, audio = false, onBack = {}, onClose = {})
+            }
+        }
+        compose.onNodeWithText(second.sourceName).performScrollTo().performClick()
         assertNull(selected)
-        compose.onNodeWithText("Запомнить для следующих серий").performScrollTo().performClick()
-        compose.onNodeWithText("Смотреть · 2160p").performScrollTo().performClick()
-        assertEquals(first, selected?.audio?.video)
-        assertTrue(selected!!.audio.original)
-        assertEquals(second, selected?.picture)
-        assertTrue(selected!!.remember)
+        compose.onNodeWithText("Лучшее качество").performScrollTo().performClick()
+        val pair = requireNotNull(selected)
+        assertEquals(first, pair.audio.video)
+        assertTrue(pair.audio.original)
+        assertEquals(second, pair.picture)
+        assertTrue(pair.best)
     }
 
     // Exercise track selection and read encoded samples on the playback thread, without hardware codecs.

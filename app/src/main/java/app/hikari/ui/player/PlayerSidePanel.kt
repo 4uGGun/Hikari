@@ -184,11 +184,16 @@ internal fun PanelContent(
     resizeIndex: Int = 0,
     onResize: (Int) -> Unit = {},
 ) {
+    var sourceReturn by remember { mutableStateOf<PlayerPanel?>(null) }
+    val navigate: (PlayerPanel) -> Unit = { next ->
+        if (next == PlayerPanel.OtherDub || next == PlayerPanel.OtherQuality) sourceReturn = panel
+        onOpen(next)
+    }
     when (panel) {
         PlayerPanel.Quality -> {
             LaunchedEffect(Unit) { actions.loadAllHosters() }
             SidePanel(if (state.torrentSource) "Раздачи" else panel.title, onClose) {
-                includerLink(env, onOpen)
+                otherSourceLink(env, audio = false, navigate, onClose)
                 if (state.hosters.isEmpty()) {
                     item { PanelHint(if (state.status != null) "Источник ещё ищет видео…" else "Видео не найдены") }
                 }
@@ -206,13 +211,15 @@ internal fun PanelContent(
                     order.forEach { v ->
                         val video = hoster.videos!![v]
                         val torrent = state.torrentMeta[video.videoUrl]
+                        val pb = state.playback
+                        val selected = pb?.mix?.picture?.choice?.let { it.sourceId == state.sourceId && it.video == video }
+                            ?: (pb != null && pb.hosterIndex == h && pb.videoIndex == v)
                         if (torrent != null) {
                             item(key = "v$h-$v") {
-                                val pb = state.playback
                                 TorrentOptionRow(
                                     meta = torrent,
                                     fallbackTitle = video.videoTitle.ifBlank { "Видео ${v + 1}" },
-                                    selected = pb != null && pb.hosterIndex == h && pb.videoIndex == v,
+                                    selected = selected,
                                     onClick = {
                                         actions.selectVideo(h, v)
                                         onClose()
@@ -222,7 +229,6 @@ internal fun PanelContent(
                             return@forEach
                         }
                         item(key = "v$h-$v") {
-                            val pb = state.playback
                             OptionRow(
                                 title = video.videoTitle.ifBlank { "Видео ${v + 1}" },
                                 subtitle = listOfNotNull(
@@ -230,7 +236,7 @@ internal fun PanelContent(
                                     "субтитры".takeIf { video.subtitleTracks.isNotEmpty() },
                                     "${video.audioTracks.size} аудио".takeIf { video.audioTracks.isNotEmpty() },
                                 ).joinToString(" · ").ifBlank { null },
-                                selected = pb != null && pb.hosterIndex == h && pb.videoIndex == v,
+                                selected = selected,
                                 onClick = {
                                     actions.selectVideo(h, v)
                                     onClose()
@@ -255,9 +261,16 @@ internal fun PanelContent(
                 }
             }
         }
-        PlayerPanel.Includer -> IncluderPanel(state, actions, onClose)
-        PlayerPanel.QualityPick -> QualityPickPanel(env, actions, onClose, onOpen)
-        PlayerPanel.Dub -> DubPanel(env, actions, onClose, onOpen)
+        PlayerPanel.OtherDub, PlayerPanel.OtherQuality -> {
+            val audio = panel == PlayerPanel.OtherDub
+            OtherSourcePanel(
+                state, actions, audio,
+                onBack = { onOpen(sourceReturn ?: if (audio) PlayerPanel.Dub else PlayerPanel.Quality) },
+                onClose = onClose,
+            )
+        }
+        PlayerPanel.QualityPick -> QualityPickPanel(env, actions, onClose, navigate)
+        PlayerPanel.Dub -> DubPanel(env, actions, onClose, navigate)
         PlayerPanel.Subtitles -> {
             val groups = snapshot.tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
             SidePanel(panel.title, onClose) {
@@ -292,6 +305,7 @@ internal fun PanelContent(
             LaunchedEffect(own) { if (own.isNotEmpty()) ownBefore = own }
             val reopening = groups.isEmpty() && ownBefore.isNotEmpty()
             SidePanel(panel.title, onClose) {
+                otherSourceLink(env, audio = true, navigate, onClose)
                 if (dubs.isEmpty()) {
                     if (groups.isEmpty()) item { PanelHint("Нет дополнительных дорожек") }
                     trackOptions(groups, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка")

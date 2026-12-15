@@ -1,25 +1,26 @@
 package app.hikari.ui.player
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Hd
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -27,332 +28,229 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.hikari.data.safeName
-import app.hikari.data.safeTitle
-import app.hikari.ui.search.SearchField
-import app.hikari.ui.source.Listing
-import app.hikari.util.episodeNumberText
-import app.hikari.util.languageLabel
+import app.hikari.player.VideoChoices
+import app.hikari.ui.components.DrawableIcon
+import app.hikari.ui.theme.corner
+import app.hikari.util.plural
 
-internal fun LazyListScope.includerLink(env: ControlEnv, open: (PlayerPanel) -> Unit) {
-    val pb = env.state.playback ?: return
-    if (!env.shortsMode) item(key = "includer") {
-        NavSetting("Инклудер", pb.mix?.summary ?: "Видео и озвучка из разных источников", Icons.Rounded.Link) {
-            open(PlayerPanel.Includer)
+/** The two native menus change one track at a time; the other keeps playing from its selected source. */
+internal fun LazyListScope.otherSourceLink(
+    env: ControlEnv, audio: Boolean, onOpen: (PlayerPanel) -> Unit, onClose: () -> Unit,
+) {
+    val state = env.state
+    val pb = state.playback ?: return
+    if (env.shortsMode || (state.episode != null && state.episode.id != pb.episodeId)) return
+    val mix = pb.mix
+    val selected = (if (audio) mix?.audio else mix?.picture)?.choice
+    item(key = "other-source") {
+        val active = selected?.takeUnless { it.original }?.let {
+            it.sourceName + " · " + if (audio) it.label else it.quality
         }
+        NavSetting("Выбрать из другого источника", active, Icons.Rounded.Public) {
+            onOpen(if (audio) PlayerPanel.OtherDub else PlayerPanel.OtherQuality)
+        }
+    }
+    if (selected != null && !selected.original) {
+        val original = state.localChoices().firstOrNull { it.original }
+        if (original != null) item(key = "original-track") {
+            OptionRow(if (audio) "Вернуть исходную озвучку" else "Вернуть исходное видео", false, {
+                env.actions.applyIncluder(state.includerPair(original, audio))
+                onClose()
+            }, enabled = state.status == null)
+        }
+    }
+    if (mix != null && mix.audio !== mix.picture) item(key = "align") {
+        val actions = env.actions
+        val status = actions.syncStatus
+        if (status.isNotBlank()) PanelHint(status)
+        OptionRow(if (actions.syncing) "Подгоняем озвучку…" else "Подогнать озвучку заново",
+            false, actions::realign, enabled = !actions.syncing && state.status == null)
     }
 }
 
-private enum class Picker(val title: String) { Main("Инклудер"), Sound("Озвучка"), Picture("Видео") }
-
 @Composable
-internal fun IncluderPanel(state: PlayerState, actions: PlayerActions, onClose: () -> Unit) {
+internal fun OtherSourcePanel(
+    state: PlayerState, actions: PlayerActions, audio: Boolean, onBack: () -> Unit, onClose: () -> Unit,
+) {
     val pb = state.playback
-    val local = remember(state.hosters, pb) { state.localChoices() }
-    val current = local.firstOrNull { it.original }
-    if (pb == null || current == null) {
-        SidePanel("Инклудер", onClose) { item { PanelHint("Сначала запустите серию") } }
+    val local = remember(state.hosters, pb, state.sourceId) { state.localChoices() }
+    val original = local.firstOrNull { it.original }
+    val title = if (audio) PlayerPanel.OtherDub.title else PlayerPanel.OtherQuality.title
+    var sourceId by remember(pb?.token, pb?.episodeId, audio) { mutableStateOf<Long?>(null) }
+    val back: () -> Unit = { if (sourceId == null) onBack() else sourceId = null }
+    BackHandler(onBack = back)
+    if (pb == null || original == null || (state.episode != null && state.episode.id != pb.episodeId)) {
+        SidePanel(title, onClose, onBack = back) { item { PanelHint("Сначала запустите серию") } }
         return
     }
-    DisposableEffect(pb.token) {
-        actions.browseIncluder(IncluderRequest.Sources)
-        onDispose { actions.browseIncluder(IncluderRequest.Cancel) }
+    val search = state.includer
+    LaunchedEffect(pb.episodeId) {
+        if (search.shouldSearch(refresh = false)) actions.findIncluder()
     }
-    val mix = pb.mix
-    var picker by remember(pb.token) { mutableStateOf(Picker.Main) }
-    var browsing by remember(pb.token) { mutableStateOf(false) }
-    var sound by remember(pb.token) { mutableStateOf(true) }
-    var audio by remember(pb.token) { mutableStateOf(mix?.audio?.choice ?: current) }
-    var picture by remember(pb.token) { mutableStateOf(mix?.picture?.choice ?: current) }
-    var keep by remember(pb.token) { mutableStateOf(mix?.remember ?: false) }
-    val canRemember = audio.canRemember && picture.canRemember
-    val browser = state.includerBrowser
-    val back: () -> Unit = {
-        when {
-            browsing && browser.step != IncluderStep.Sources -> actions.browseIncluder(IncluderRequest.Back)
-            browsing -> {
-                browsing = false
-                sound = picker != Picker.Picture
+    val currentAudio = pb.mix?.audio?.choice ?: original
+    val currentPicture = pb.mix?.picture?.choice ?: original
+    val id = sourceId
+    val options = remember(local, search.options) { (local + search.options).distinct() }
+    val bySource = remember(options) { options.groupBy { it.sourceId } }
+    val sources = remember(search.sources, bySource, state.sourceId) {
+        val known = search.sources.associateBy { it.id }
+        val missing = bySource.filterKeys { it !in known }.map { (key, videos) ->
+            IncluderSource(key, videos.first().sourceName, loading = false)
+        }
+        (known.values + missing).sortedBy { source ->
+            when {
+                source.id == state.sourceId -> 1
+                source.id in bySource -> 0
+                source.loading -> 2
+                else -> 3
             }
-            else -> picker = Picker.Main
         }
     }
-    BackHandler(enabled = browsing || picker != Picker.Main, onBack = back)
-    val choose: (IncluderChoice) -> Unit = { choice ->
-        if (browser.loading && browsing) actions.browseIncluder(IncluderRequest.Cancel)
-        if (sound) audio = choice else picture = choice
-        browsing = false
-        picker = Picker.Main
-    }
-    if (browsing) {
-        IncluderSourcePanel(state, local, sound, { sound = it }, if (sound) audio else picture,
-            actions::browseIncluder, choose, back, onClose)
-        return
+    val selectedSource = sources.firstOrNull { it.id == id }
+    val available = if (id == null) options else bySource[id].orEmpty()
+    val canChoose = state.status == null
+    fun choose(choice: IncluderChoice, best: Boolean = false) {
+        if (!canChoose) return
+        actions.applyIncluder(state.includerPair(choice, audio, best))
+        onClose()
     }
 
-    val search = state.includer
-    val options = remember(local, search.options, browser.choices, audio, picture) {
-        // Keep the last manually picked episode handy for the other half of the pair.
-        val recent = browser.choices.takeIf { audio in it || picture in it }.orEmpty()
-        (local + search.options + recent + listOf(audio, picture)).distinct()
-    }
-    key(picker) {
-        SidePanel(picker.title, onClose, onBack = if (picker != Picker.Main) back else null) {
-            item {
-                val note = state.episodeTitle.takeIf { picker == Picker.Main && it.isNotBlank() }
-                    ?: "Поиск по названию, сезоны и серии"
-                NavSetting("Выбрать источник", note, Icons.Rounded.TravelExplore) {
-                    if (browser.step != IncluderStep.Sources) actions.browseIncluder(IncluderRequest.Sources)
-                    sound = picker != Picker.Picture
-                    browsing = true
+    val sourceList = rememberLazyListState()
+    key(id) {
+        val listState = if (id == null) sourceList else rememberLazyListState()
+        SidePanel(selectedSource?.name ?: title, onClose, listState, onBack = back) {
+            if (!audio) {
+                val best = available.asSequence().filter { it.height > 0 }.maxWithOrNull(
+                    compareBy<IncluderChoice> { it.height }
+                        .thenBy { it == currentPicture }
+                        .thenBy { it.original }
+                        .thenBy { it == currentAudio },
+                )
+                val incomplete = if (id == null) search.searching || state.hosters.any { it.loading }
+                    else if (id == state.sourceId) state.hosters.any { it.loading } else selectedSource?.loading == true
+                item(key = "best") {
+                    OptionRow(
+                        "Лучшее качество", best != null && best == currentPicture && pb.mix?.best == true,
+                        { best?.let { choose(it, best = true) } },
+                        subtitle = when {
+                            best != null -> best.quality + (if (incomplete) " · из найденных" else "") + " · " + best.sourceName
+                            incomplete -> "Проверяем разрешения…"
+                            else -> "Качество не указано"
+                        },
+                        enabled = canChoose && best != null,
+                    )
                 }
             }
-            if (picker == Picker.Main) {
-                item {
-                    NavSetting("Озвучка", audio.description(true), Icons.Rounded.RecordVoiceOver) {
-                        sound = true
-                        picker = Picker.Sound
-                    }
-                    NavSetting("Видео", picture.description(false), Icons.Rounded.Hd) {
-                        sound = false
-                        picker = Picker.Picture
-                    }
-                    if (!(audio.original && picture.original) && state.status == null) {
-                        Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                            ActionChip("Смотреть · " + picture.quality, Icons.Rounded.PlayArrow, {
-                                actions.applyIncluder(IncluderPair(audio, picture, keep && canRemember))
-                                onClose()
-                            }, primary = true)
+            if (id != null) {
+                val shown = available.sortedWith(compareByDescending<IncluderChoice> { it.height }
+                    .thenByDescending { it == currentPicture }.thenByDescending { it == currentAudio })
+                    .distinctBy { if (it.torrent) it else it.height }
+                items(shown) { choice ->
+                    val label = if (choice.torrent) choice.label else choice.host
+                    OptionRow(choice.quality, choice == currentPicture, { choose(choice) },
+                        subtitle = label.takeIf { it.isNotBlank() }, enabled = canChoose)
+                }
+                if (shown.isEmpty()) item {
+                    PanelHint(if (search.searching) "Ищем серию…" else selectedSource?.error ?: "Серия не найдена")
+                }
+                return@SidePanel
+            }
+
+            if (search.searching) item(key = "progress") {
+                val other = sources.filterNot { it.id == state.sourceId }
+                val progress = if (other.isEmpty()) "" else " " + other.count { !it.loading } + " из " + other.size
+                PanelHint("Ищем серию в других источниках…" + progress)
+            }
+            if (audio) {
+                // A server or a torrent title is not a studio name. Collapse heights, not providers.
+                val dubs = options.mapNotNull { choice -> choice.confirmedDub?.let { it to choice } }
+                    .sortedWith(compareByDescending<Pair<String, IncluderChoice>> { it.second == currentAudio }
+                        .thenByDescending { it.second.height })
+                    .distinctBy { it.second.sourceId to it.first.lowercase() }
+                    .groupBy { it.second.sourceId }
+                sources.forEach { source ->
+                    val tracks = dubs[source.id].orEmpty()
+                    if (tracks.isNotEmpty()) {
+                        item(key = "dub-source-" + source.id) { DubSourceHeader(source) }
+                        items(tracks, key = { (name, _) -> "dub-" + source.id + "-" + name }) { (name, choice) ->
+                            OptionRow(name, choice == currentAudio, { choose(choice) }, enabled = canChoose)
                         }
                     }
-                    if (canRemember) {
-                        ToggleSetting("Запомнить для следующих серий", null, keep, { keep = it })
-                    } else {
-                        PanelHint("Номера серий не совпадают или неизвестны. Выбор действует только для этой серии.")
-                    }
-                    if (mix != null && mix.audio !== mix.picture && audio == mix.audio.choice && picture == mix.picture.choice) {
-                        OptionRow(if (actions.syncing) "Подгоняем звук…" else "Подогнать звук заново",
-                            false, actions::realign, subtitle = actions.syncStatus, enabled = !actions.syncing)
-                    }
                 }
-                if (mix != null) item {
-                    OptionRow("Вернуть исходное видео и звук", false, { actions.applyIncluder(null); onClose() })
+                if (!search.searching && dubs.keys.none { it != state.sourceId }) item {
+                    PanelHint("В других источниках озвучки не найдены")
                 }
             } else {
-                streamRows(options, sound, if (sound) audio else picture, choose)
-            }
-            when {
-                search.searching -> item { PanelHint("Ищем серию в других источниках…") }
-                !search.searched -> item {
-                    OptionRow("Найти серию во всех источниках", false, { actions.findIncluder() })
-                }
-                else -> {
-                    if (search.options.isEmpty()) item { PanelHint("В других источниках серия не найдена") }
-                    item {
-                        OptionRow("Повторить поиск", false, { actions.findIncluder(true) },
-                            subtitle = if (search.failures > 0) "Часть источников не ответила" else null)
-                    }
+                items(sources, key = { it.id }) { source ->
+                    val current = source.id == state.sourceId
+                    val row = if (current) source.copy(loading = state.hosters.any { it.loading }) else source
+                    QualitySourceRow(row, bySource[source.id].orEmpty(), current) { sourceId = source.id }
                 }
             }
-        }
-    }
-}
-
-private fun IncluderChoice.description(sound: Boolean): String =
-    listOfNotNull(if (sound) label else quality, sourceName, manualTitle?.safeTitle(), manualEpisode)
-        .distinct().joinToString(" · ")
-
-private fun LazyListScope.streamRows(
-    options: List<IncluderChoice>, sound: Boolean, selected: IncluderChoice, onChoose: (IncluderChoice) -> Unit,
-) {
-    val ordered = options.sortedByDescending { it.height }
-    val shown = if (sound) {
-        ordered.sortedWith(compareByDescending<IncluderChoice> { it == selected }.thenByDescending { it.original })
-            .distinctBy { if (it.torrent) it else listOf(it.sourceId, it.titleUrl, it.manualEpisode, it.dubKey) }
-    } else ordered
-    items(shown) { choice ->
-        val description = listOfNotNull(choice.sourceName, choice.manualEpisode, choice.manualTitle?.safeTitle(),
-            if (sound) choice.quality else choice.label.takeIf { it != choice.sourceName },
-            if (choice.original) "Исходное" else null).joinToString(" · ")
-        OptionRow(if (sound) choice.label else choice.quality, choice == selected, { onChoose(choice) }, subtitle = description)
-    }
-}
-
-@Composable
-private fun IncluderSourcePanel(
-    state: PlayerState,
-    local: List<IncluderChoice>,
-    sound: Boolean,
-    onSound: (Boolean) -> Unit,
-    selected: IncluderChoice,
-    request: (IncluderRequest) -> Unit,
-    onChoose: (IncluderChoice) -> Unit,
-    onBack: () -> Unit,
-    onClose: () -> Unit,
-) {
-    val browser = state.includerBrowser
-    val source = browser.sources.firstOrNull { it.id == browser.sourceId }
-    val focus = LocalFocusManager.current
-    var sourceFilter by remember { mutableStateOf("") }
-    var query by remember(browser.sourceId, browser.listing, browser.query) { mutableStateOf(browser.query) }
-    var episodeFilter by remember(browser.title, browser.season) { mutableStateOf("") }
-    var showCurrent by remember(browser.sourceId, browser.listing, browser.query) { mutableStateOf(false) }
-    val submit: () -> Unit = {
-        focus.clearFocus()
-        if (query.isNotBlank()) request(IncluderRequest.Search(query.trim()))
-    }
-    val heading = when (browser.step) {
-        IncluderStep.Sources -> "Источники"
-        IncluderStep.Titles -> source?.name ?: "Поиск в источнике"
-        IncluderStep.Seasons -> "Сезоны"
-        IncluderStep.Episodes -> "Серии"
-        IncluderStep.Choices -> "Выбор потока"
-    }
-    // A long season or a paged search should reopen at the same row on Back.
-    val sourcesList = rememberLazyListState()
-    val titlesList = key(browser.sourceId, browser.listing, browser.query) { rememberLazyListState() }
-    val seasonsList = key(browser.title) { rememberLazyListState() }
-    val episodesList = key(browser.title, browser.season) { rememberLazyListState() }
-    val choicesList = key(browser.episode, sound) { rememberLazyListState() }
-    val list = when (browser.step) {
-        IncluderStep.Sources -> sourcesList
-        IncluderStep.Titles -> titlesList
-        IncluderStep.Seasons -> seasonsList
-        IncluderStep.Episodes -> episodesList
-        IncluderStep.Choices -> choicesList
-    }
-    val ready = !browser.loading && browser.error == null
-    SidePanel(heading, onClose, list, onBack) {
-        when (browser.step) {
-            IncluderStep.Sources -> {
-                if (browser.sources.size > 5) item {
-                    SearchField(sourceFilter, { sourceFilter = it }, { focus.clearFocus() }, "Поиск источника")
-                }
-                val matching = browser.sources.filter { it.name.contains(sourceFilter.trim(), ignoreCase = true) }
-                items(matching, key = { it.id }) { src ->
-                    val note = listOfNotNull(
-                        if (src.id == state.sourceId) "Сейчас смотрите здесь" else null,
-                        src.lang.takeIf { it.isNotBlank() }?.let(::languageLabel),
-                    ).joinToString(" · ")
-                    OptionRow(src.name, false, {
-                        focus.clearFocus()
-                        request(IncluderRequest.Select(src.id))
-                    }, subtitle = note.takeIf { it.isNotBlank() })
-                }
-                if (ready && matching.isEmpty()) item {
-                    PanelHint(if (browser.sources.isEmpty()) "Нет доступных источников. Добавьте их в разделе «Источники»."
-                        else "Такого источника нет. Измените запрос.")
-                }
-            }
-            IncluderStep.Titles -> {
-                item {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SearchField(query, { query = it }, submit, "Название аниме", Modifier.weight(1f))
-                        RoundButton(Icons.AutoMirrored.Rounded.ArrowForward, "Найти", submit, enabled = query.isNotBlank())
-                    }
-                    if (source != null && (source.supportsPopular || source.supportsLatest)) {
-                        Row(Modifier.padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (source.supportsPopular) GlassChip("Популярное", Icons.Rounded.Check.takeIf { browser.listing == Listing.POPULAR }) {
-                                focus.clearFocus()
-                                query = ""
-                                request(IncluderRequest.Popular)
-                            }
-                            if (source.supportsLatest) GlassChip("Новое", Icons.Rounded.Check.takeIf { browser.listing == Listing.LATEST }) {
-                                focus.clearFocus()
-                                query = ""
-                                request(IncluderRequest.Latest)
-                            }
-                        }
-                    }
-                }
-                if (browser.sourceId == state.sourceId && local.isNotEmpty()) {
-                    item {
-                        OptionRow("Текущая серия", showCurrent, { showCurrent = !showCurrent }, subtitle = state.episodeTitle)
-                    }
-                    if (showCurrent) {
-                        item { StreamRole(sound, onSound) }
-                        streamRows(local, sound, selected, onChoose)
-                    }
-                }
-                if (query.trim() != browser.query.trim()) {
-                    item { PanelHint(if (query.isBlank()) "Введите название аниме" else "Нажмите «Найти» для поиска по новому запросу") }
-                    return@SidePanel
-                }
-                items(browser.titles) { title ->
-                    OptionRow(title.safeTitle().orEmpty(), false, {
-                        focus.clearFocus()
-                        request(IncluderRequest.Title(title))
-                    })
-                }
-                if (ready && browser.hasNext) item {
-                    OptionRow("Показать ещё", false, { request(IncluderRequest.More) })
-                }
-                if (ready && browser.titles.isEmpty()) item {
-                    PanelHint(if (browser.query.isBlank() && browser.listing == Listing.SEARCH) "Введите название аниме"
-                        else "Ничего не найдено. Попробуйте другое название.")
-                }
-            }
-            IncluderStep.Seasons -> {
-                browser.title?.safeTitle()?.let { item { PanelHint(it) } }
-                items(browser.seasons) { season ->
-                    OptionRow(season.safeTitle().orEmpty(), false, { request(IncluderRequest.Title(season)) })
-                }
-                if (ready && browser.seasons.isEmpty()) item { PanelHint("В источнике нет сезонов") }
-            }
-            IncluderStep.Episodes -> {
-                (browser.season ?: browser.title)?.safeTitle()?.let { item { PanelHint(it) } }
-                if (browser.episodes.size > 12) item {
-                    SearchField(episodeFilter, { episodeFilter = it }, { focus.clearFocus() }, "Номер или название серии")
-                }
-                val number = state.episode?.episodeNumber?.takeIf { it >= 0f }
-                val filter = episodeFilter.trim()
-                val visible = browser.episodes.filter { episode ->
-                    filter.isEmpty() || episode.safeName().orEmpty().contains(filter, true) ||
-                        episodeNumberText(episode.episode_number).orEmpty().contains(filter)
-                }
-                itemsIndexed(visible) { index, episode ->
-                    val label = episodeNumberText(episode.episode_number)
-                    val name = episode.safeName()?.takeIf { it.isNotBlank() } ?: "Серия " + (label ?: (index + 1))
-                    val note = listOfNotNull(
-                        if (episode.episode_number == number) "Номер совпадает" else null,
-                        episode.scanlator?.takeIf { it.isNotBlank() },
-                    ).joinToString(" · ")
-                    OptionRow(name, false, {
-                        focus.clearFocus()
-                        request(IncluderRequest.Episode(episode))
-                    }, subtitle = note.takeIf { it.isNotBlank() }, leading = label)
-                }
-                if (ready && visible.isEmpty()) item {
-                    PanelHint(if (filter.isEmpty()) "В источнике нет серий" else "Ничего не найдено")
-                }
-            }
-            IncluderStep.Choices -> {
-                item {
-                    PanelHint(listOfNotNull((browser.season ?: browser.title)?.safeTitle(),
-                        browser.episode?.safeName()).joinToString(" · "))
-                    StreamRole(sound, onSound)
-                }
-                streamRows(browser.choices, sound, selected, onChoose)
-                if (ready && browser.choices.isEmpty()) item { PanelHint("В этой серии нет доступных потоков") }
-            }
-        }
-        if (browser.loading) item { PanelHint("Загружаем…") }
-        browser.error?.let { error ->
-            item {
-                PanelHint(error)
-                OptionRow("Повторить", false, { request(IncluderRequest.Retry) })
+            if (!search.searching && search.searched) item(key = "retry") {
+                OptionRow("Повторить поиск", false, { actions.findIncluder(true) },
+                    subtitle = if (search.failures > 0) "Часть источников не ответила" else null)
             }
         }
     }
 }
 
 @Composable
-private fun StreamRole(sound: Boolean, onSound: (Boolean) -> Unit) {
-    Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        GlassChip("Озвучка", Icons.Rounded.Check.takeIf { sound }) { onSound(true) }
-        GlassChip("Видео", Icons.Rounded.Check.takeUnless { sound }) { onSound(false) }
+private fun DubSourceHeader(source: IncluderSource) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        DrawableIcon(source.icon, size = 28.dp, fallbackUrl = source.iconUrl)
+        Text(source.name, style = MaterialTheme.typography.titleSmall, color = Color.White.copy(alpha = 0.75f),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun QualitySourceRow(
+    source: IncluderSource, choices: List<IncluderChoice>, original: Boolean, onClick: () -> Unit,
+) {
+    val ready = choices.isNotEmpty()
+    val maxHeight = choices.maxOfOrNull { it.height }?.takeIf { it > 0 }
+    val status = when {
+        !ready && source.loading -> "Ищем серию…"
+        !ready -> source.error ?: "Серия не найдена"
+        maxHeight == null -> "Качество не указано"
+        original -> "Исходный источник"
+        else -> plural(choices.size, "вариант", "варианта", "вариантов")
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp).clip(RoundedCornerShape(corner(16)))
+            .background(if (ready) GlassFill else Color.Transparent)
+            .clickable(enabled = ready, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        DrawableIcon(source.icon, size = 36.dp, fallbackUrl = source.iconUrl)
+        Column(Modifier.weight(1f)) {
+            Text(source.name, style = MaterialTheme.typography.titleSmall, color = Color.White, maxLines = 1,
+                overflow = TextOverflow.Ellipsis)
+            Text(status, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.65f),
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (ready) {
+            Text(maxHeight?.let { "до " + VideoChoices.qualityLabel(it) } ?: "Авто",
+                style = MaterialTheme.typography.labelLarge, color = Color.White,
+                modifier = Modifier.clip(RoundedCornerShape(corner(9))).background(GlassFill)
+                    .padding(horizontal = 8.dp, vertical = 5.dp))
+        }
+        if (source.loading) GradientSpinner(Modifier.size(16.dp).semantics {
+            contentDescription = "Загружаем варианты"
+        }, stroke = 2.dp)
+        else if (ready) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
+            tint = Color.White.copy(alpha = 0.75f), modifier = Modifier.size(18.dp))
     }
 }

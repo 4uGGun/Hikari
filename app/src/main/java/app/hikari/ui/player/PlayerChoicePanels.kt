@@ -50,7 +50,7 @@ internal fun QualityPickPanel(
     val dub = choices.dub(playing?.dubKey)
     val pick = state.qualityPick
     // The dub was chosen last: its qualities. Otherwise every quality of every dub.
-    val ofDub = dub?.takeIf { state.byDub }
+    val ofDub = dub?.takeIf { state.byDub && state.playback?.mix == null }
     val qualities = choices.qualities(ofDub?.key)
 
     fun chooseBest() {
@@ -64,11 +64,14 @@ internal fun QualityPickPanel(
         val target = choices.dubWith(height, dub?.key)
         play(actions, choices.target(target?.key, p, playing?.height), p, byDub = false)
         // The dub had to change: the dubs in this quality are shown right away, any of them can be taken.
-        if (target != null && target.key != dub?.key && choices.dubsWith(height).size > 1) onOpen(PlayerPanel.Dub) else onClose()
+        if (state.playback?.mix == null && target != null && target.key != dub?.key && choices.dubsWith(height).size > 1) onOpen(PlayerPanel.Dub) else onClose()
     }
 
+    val picture = state.playback?.mix?.picture?.choice
+    val localPicture = picture == null || picture.sourceId == state.sourceId
+    val bestSelected = state.playback?.mix?.best ?: (pick == QualityPick.Best)
     SidePanel(PlayerPanel.QualityPick.title, onClose) {
-        includerLink(env, onOpen)
+        otherSourceLink(env, audio = false, onOpen, onClose)
         item(key = "for") {
             PanelHint(if (ofDub != null) "Все качества озвучки «${ofDub.name}»" else "Все качества серии — после выбора в «Озвучке» останутся озвучки с этим качеством")
         }
@@ -80,7 +83,7 @@ internal fun QualityPickPanel(
                 OptionRow(
                     title = "Лучшее",
                     subtitle = "Самое высокое" + (dub?.let { " у «${it.name}»" } ?: "") + " · " + VideoChoices.qualityLabel(best),
-                    selected = pick == QualityPick.Best,
+                    selected = localPicture && bestSelected,
                     onClick = { chooseBest() },
                 )
             }
@@ -96,7 +99,7 @@ internal fun QualityPickPanel(
                         if (ofDub == null) "есть у " + plural(choices.dubsWith(height).size, "озвучки", "озвучек", "озвучек") else null,
                         if (servers > 1) "на ${plural(servers, "сервере", "серверах", "серверах")}" else null,
                     ).joinToString(" · "),
-                    selected = pick != QualityPick.Best && playing?.height == height,
+                    selected = localPicture && !bestSelected && (picture?.height ?: playing?.height) == height,
                     onClick = { choose(height) },
                 )
             }
@@ -106,7 +109,7 @@ internal fun QualityPickPanel(
             Spacer(Modifier.height(8.dp))
             NavSetting(
                 title = "Озвучка",
-                subtitle = dub?.name ?: plural(choices.dubs.size, "озвучка", "озвучки", "озвучек"),
+                subtitle = state.playback?.mix?.audio?.choice?.label ?: dub?.name ?: plural(choices.dubs.size, "озвучка", "озвучки", "озвучек"),
                 icon = Icons.Rounded.RecordVoiceOver,
                 onClick = { onOpen(PlayerPanel.Dub) },
             )
@@ -146,7 +149,7 @@ internal fun DubPanel(
     val playing = env.playing
     val pick = state.qualityPick
     // The quality was chosen last: only the dubs in it. An episode without it lists all.
-    val only = (pick as? QualityPick.Height)?.height?.takeIf { !state.byDub }
+    val only = (pick as? QualityPick.Height)?.height?.takeIf { !state.byDub && state.playback?.mix == null }
     val inQuality = only?.let(choices::dubsWith).orEmpty()
     val shown = inQuality.ifEmpty { choices.dubs }
 
@@ -155,8 +158,9 @@ internal fun DubPanel(
         onClose()
     }
 
+    val sound = state.playback?.mix?.audio?.choice
     SidePanel(PlayerPanel.Dub.title, onClose) {
-        includerLink(env, onOpen)
+        otherSourceLink(env, audio = true, onOpen, onClose)
         if (only != null) {
             val quality = VideoChoices.qualityLabel(only)
             item(key = "only") {
@@ -171,7 +175,7 @@ internal fun DubPanel(
                 OptionRow(
                     title = dub.name,
                     subtitle = dubSubtitle(dub, state),
-                    selected = dub.key == playing?.dubKey,
+                    selected = (sound == null || sound.sourceId == state.sourceId) && dub.key == (sound?.dubKey ?: playing?.dubKey),
                     onClick = { choose(dub) },
                 )
             }
@@ -181,7 +185,7 @@ internal fun DubPanel(
             Spacer(Modifier.height(8.dp))
             NavSetting(
                 title = "Качество",
-                subtitle = when (pick) {
+                subtitle = state.playback?.mix?.picture?.choice?.quality ?: when (pick) {
                     QualityPick.Best -> "Лучшее" + (playing?.let { " · " + VideoChoices.qualityLabel(it.height) } ?: "")
                     else -> playing?.let { VideoChoices.qualityLabel(it.height) } ?: "Выбрать"
                 },

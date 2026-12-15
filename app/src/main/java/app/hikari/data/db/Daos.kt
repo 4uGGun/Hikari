@@ -16,6 +16,10 @@ interface AnimeDao {
     @Query("SELECT * FROM anime WHERE id = :id")
     fun observe(id: Long): Flow<AnimeEntity?>
 
+    /** Local options already found by «Где смотреть» for this exact catalogue entry. */
+    @Query("SELECT * FROM anime WHERE catalogId = :catalogId")
+    suspend fun forCatalog(catalogId: Long): List<AnimeEntity>
+
     @Query("SELECT * FROM anime WHERE source = :source AND url = :url LIMIT 1")
     suspend fun find(source: Long, url: String): AnimeEntity?
 

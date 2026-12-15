@@ -22,8 +22,7 @@ enum class PlayerControl(
     val labeled: Boolean = false,
 ) {
     Quality("quality", "Видео и качество", PlayerZone.Top, "Видна, когда источник нашёл видео", labeled = true),
-    Dub("dub", "Озвучка", PlayerZone.Top, "Видна, если у источника несколько озвучек", labeled = true),
-    Includer("includer", "Инклудер", PlayerZone.Top, "Видео и озвучка из разных источников", labeled = true),
+    Dub("dub", "Озвучка", PlayerZone.Top, "Озвучки текущего и других источников", labeled = true),
     Audio("audio", "Аудиодорожка", PlayerZone.Top, "Видна, если в видео несколько дорожек"),
     Subtitles("subs", "Субтитры", PlayerZone.Top),
     Speed("speed", "Скорость", PlayerZone.Top, labeled = true),
@@ -141,7 +140,7 @@ data class PlayerLayout(
         val Default = PlayerLayout(
             mapOf(
                 PlayerZone.Top to listOf(
-                    PlayerControl.Quality, PlayerControl.Dub, PlayerControl.Includer, PlayerControl.Audio, PlayerControl.Subtitles, PlayerControl.Speed,
+                    PlayerControl.Quality, PlayerControl.Dub, PlayerControl.Audio, PlayerControl.Subtitles, PlayerControl.Speed,
                     PlayerControl.Pip, PlayerControl.Settings, PlayerControl.More,
                 ),
                 PlayerZone.Center to listOf(PlayerControl.Prev, PlayerControl.Rewind, PlayerControl.PlayPause, PlayerControl.Forward, PlayerControl.Next),

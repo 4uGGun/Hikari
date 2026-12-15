@@ -192,6 +192,16 @@ class PlayerLayoutTest {
     }
 
     @Test
+    fun retiringTheStandalonePickerPreservesTheOtherControls() {
+        val old = PlayerLayout.decode("v=4;top=speed,includer,dub,quality,more;center=play;icons=includer,speed;off=includer,lock")
+        assertEquals(listOf(PlayerControl.Speed, PlayerControl.Dub, PlayerControl.Quality, PlayerControl.More), old.items(PlayerZone.Top))
+        assertEquals(listOf(PlayerControl.PlayPause), old.items(PlayerZone.Center))
+        assertTrue(old.isIconOnly(PlayerControl.Speed))
+        assertEquals(listOf(PlayerControl.Lock), old.removed)
+        assertFalse("includer" in old.encode())
+    }
+
+    @Test
     fun oldLayoutsGetTheDubButtonNextToQuality() {
         // Saved before «Озвучка»: it comes right after «Видео и качество».
         val onScreen = PlayerLayout.decode("v=2;top=speed,quality,audio,more;center=play;bottomStart=;bottomEnd=;icons=quality")

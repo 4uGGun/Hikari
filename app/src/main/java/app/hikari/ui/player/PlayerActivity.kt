@@ -251,15 +251,17 @@ class PlayerActivity : ComponentActivity() {
             saveProgress()
             vm.playEpisode(id)
         }
-        override fun selectVideo(hoster: Int, video: Int) = vm.selectVideo(hoster, video, player.currentPosition)
+        override fun selectVideo(hoster: Int, video: Int) =
+            vm.selectVideo(hoster, video, player.currentPosition) { player.currentPosition.coerceAtLeast(0) to player.playWhenReady }
         override fun selectVariants(variants: List<Pair<Int, Int>>, pick: QualityPick, byDub: Boolean) =
-            vm.selectVariants(variants, pick, byDub, player.currentPosition)
+            vm.selectVariants(variants, pick, byDub, player.currentPosition) {
+                player.currentPosition.coerceAtLeast(0) to player.playWhenReady
+            }
         override fun loadHoster(hoster: Int) {
             vm.loadHoster(hoster, force = true)
         }
         override fun loadAllHosters() = vm.loadAllHosters()
         override fun findIncluder(refresh: Boolean) = vm.findIncluder(refresh)
-        override fun browseIncluder(request: IncluderRequest) = vm.browseIncluder(request)
         override fun applyIncluder(pair: IncluderPair?) {
             vm.applyIncluder(pair) { player.currentPosition.coerceAtLeast(0) to player.playWhenReady }
         }
@@ -491,7 +493,7 @@ class PlayerActivity : ComponentActivity() {
     private fun recoverMix(pb: Playback, reason: String) {
         val mix = pb.mix ?: return
         if (separate == null && mix.audio !== mix.picture) {
-            Diag.w("Player", "Инклудер · $reason Пробуем раздельное воспроизведение")
+            Diag.w("Player", "Синхронизация · $reason Пробуем раздельное воспроизведение")
             startSeparate(pb, appliedOffsetMs, player.currentPosition, player.playWhenReady)
         } else vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, reason)
     }
@@ -570,31 +572,34 @@ class PlayerActivity : ComponentActivity() {
         aligning = true
         alignment = lifecycleScope.launch {
             var failed = 0
-            var attempted = 0
+            var finished = false
             val match = withTimeoutOrNull(55_000) {
                 IncluderSync.findMatch(scenes, progress = { scene, i ->
-                    attempted++
                     alignmentStatus = "${i + 1}/${scenes.size} · ${scene.label}…"
                 }, failed = { scene, error ->
                     failed++
                     val reason = (error as? PlaybackException)?.errorCodeName ?: error?.javaClass?.simpleName ?: "Мало звука или тайм-аут"
-                    Diag.w("Player", "Инклудер · ${scene.label} · $reason")
-                }, samples = ::samples)
+                    Diag.w("Player", "Синхронизация · ${scene.label} · $reason")
+                }, samples = ::samples).also { finished = true }
             }
             if (current?.token != pb.token || !isActive) return@launch
             aligning = false
             if (match == null) {
-                alignmentStatus = when {
-                    attempted < scenes.size -> "Истекло время поиска"
-                    failed == scenes.size -> "Не удалось прочитать звук"
-                    else -> "Нет надёжного совпадения"
+                val reason = when {
+                    !finished -> "истекло время поиска"
+                    failed == scenes.size -> "не удалось прочитать звук"
+                    else -> "нет надёжного совпадения"
+                }
+                alignmentStatus = "Синхронизация не подтверждена: $reason. Сдвиг не изменён."
+                if (!inPip && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    Toast.makeText(this@PlayerActivity, alignmentStatus, Toast.LENGTH_LONG).show()
                 }
                 return@launch
             }
             val shift = if (kotlin.math.abs(match.offsetMs) < 60) 0L else match.offsetMs
             val value = if (shift == 0L) "Звук совпадает" else "${if (shift > 0) "+" else ""}$shift мс"
             alignmentStatus = "${match.scene.label} · $value"
-            Diag.i("Player", "Инклудер · $alignmentStatus")
+            Diag.i("Player", "Синхронизация · $alignmentStatus")
             if (appliedOffsetMs == shift || player.playbackState == Player.STATE_ENDED) return@launch
             appliedOffsetMs = shift
             val link = separate
@@ -1124,7 +1129,6 @@ interface PlayerActions {
     fun loadHoster(hoster: Int)
     fun loadAllHosters()
     fun findIncluder(refresh: Boolean = false) {}
-    fun browseIncluder(request: IncluderRequest) {}
     fun applyIncluder(pair: IncluderPair?) {}
     fun retry()
     fun refreshLink() = retry()

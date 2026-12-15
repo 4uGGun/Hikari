@@ -70,7 +70,13 @@ internal data class MainAction(val text: String, val kind: Kind, val icon: Image
     enum class Kind { PLAY, PLAY_MERGED, PICKER, SOURCES, NONE }
 }
 
-internal fun mainAction(state: DetailsState): MainAction {
+/** A filter never selects a replacement source or lets the merged list play a hidden source. */
+internal fun needsWatchSource(
+    filtered: Boolean, showAll: Boolean, linked: Long?, options: List<SourceOption>,
+): Boolean = filtered && (showAll || options.none { it.entryId == linked })
+
+internal fun mainAction(state: DetailsState, chooseSource: Boolean = false): MainAction {
+    if (chooseSource) return MainAction("Выбрать источник", MainAction.Kind.PICKER, Icons.Rounded.TravelExplore)
     val search = state.search
     if (state.isCatalog && state.showAll) {
         val target = state.mergedTarget
@@ -134,15 +140,16 @@ internal fun WhereToWatch(
     modifier: Modifier = Modifier,
     /** A long press on a source: its page in WebView. */
     onOpenOption: (SourceOption) -> Unit = {},
-    /** Display order only: do not change playback preferences or the merged episodes. */
+    /** Filtered or sorted for display only. Do not change playback preferences. */
     options: List<SourceOption> = state.options,
+    voiceStatus: (@Composable () -> Unit)? = null,
 ) {
     val search = state.search
     Column(modifier.padding(top = 18.dp).animateContentSize()) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Где смотреть", style = MaterialTheme.typography.titleLarge)
-                if (search.hasSources) {
+                if (search.hasSources && voiceStatus == null) {
                     Text(
                         searchStatus(search),
                         style = MaterialTheme.typography.bodySmall,
@@ -167,7 +174,8 @@ internal fun WhereToWatch(
                 }
             }
         }
-        if (search.running && search.hasSources) {
+        voiceStatus?.invoke()
+        if (voiceStatus == null && search.running && search.hasSources) {
             LinearProgressIndicator(
                 progress = { if (search.total == 0) 0f else search.done.toFloat() / search.total },
                 modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp).height(3.dp).clip(CircleShape),
@@ -184,7 +192,7 @@ internal fun WhereToWatch(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(top = 10.dp),
                 ) {
-                    if (state.canShowAll) {
+                    if (voiceStatus == null && state.canShowAll) {
                         item(key = "all") {
                             SourceChip(
                                 title = "Все",
@@ -200,6 +208,7 @@ internal fun WhereToWatch(
                             title = option.name,
                             subtitle = option.status(),
                             selected = !state.showAll && option.entryId == state.linked?.id,
+                            modifier = if (voiceStatus != null) Modifier.animateItem(fadeOutSpec = null) else Modifier,
                             onClick = { onSelect(option) },
                             onLongClick = { onOpenOption(option) },
                             error = option.error != null && option.episodes.isEmpty() && !option.seasons,
@@ -208,7 +217,7 @@ internal fun WhereToWatch(
                     }
                 }
                 // The page of a source in WebView: a long press on it; only a missing source is spelled out.
-                if (!state.showAll && state.linked != null && state.sourceMissing) {
+                if (voiceStatus == null && !state.showAll && state.linked != null && state.sourceMissing) {
                     Text(
                         "Источник удалён — выберите другой",
                         style = MaterialTheme.typography.bodySmall,
@@ -224,7 +233,7 @@ internal fun WhereToWatch(
                 action = "Открыть",
                 onAction = onOpenSources,
             )
-            !search.running -> NoticeCard(
+            voiceStatus == null && !search.running -> NoticeCard(
                 icon = Icons.Rounded.SearchOff,
                 title = "В ваших источниках нет",
                 message = "Ни один источник не нашёл этот тайтл по названиям. Попробуйте поискать вручную.",

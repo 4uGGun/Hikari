@@ -248,7 +248,8 @@ enum class PlayerPanel(val title: String) {
 
     /** Several dubs: the dubs, only the ones in the chosen quality. */
     Dub("Озвучка"),
-    Includer("Инклудер"),
+    OtherDub("Озвучки из других источников"),
+    OtherQuality("Качество из других источников"),
     Subtitles("Субтитры"),
     Audio("Аудиодорожки"),
     Speed("Скорость"),
@@ -362,6 +363,12 @@ fun PlayerScreen(
         flash = text
         flashIcon = icon
         flashTick++
+    }
+
+    LaunchedEffect(actions.syncing) {
+        if (actions.syncing && !inPip && !locked) {
+            showFlash("Подгоняем озвучку…", Icons.AutoMirrored.Rounded.VolumeUp)
+        }
     }
 
     fun seekBy(delta: Long) {

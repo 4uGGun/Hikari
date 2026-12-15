@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -16,10 +17,12 @@ import app.hikari.ui.details.FoundSource
 import app.hikari.ui.details.SourceOption
 import app.hikari.ui.details.SourcePickerSheet
 import app.hikari.ui.details.WatchMeta
+import app.hikari.ui.details.WatchMetaProgress
 import app.hikari.ui.details.WatchOrderUi
 import app.hikari.ui.details.WatchSearchUi
 import app.hikari.ui.details.sortedWatchOptions
 import app.hikari.ui.theme.HikariTheme
+import com.github.takahirom.roborazzi.captureRoboImage
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -45,6 +48,7 @@ class WatchPickerUiTest {
     private var order by mutableStateOf(
         WatchOrderUi(
             voices = listOf("AniDUB", "AniLibria"),
+            progress = WatchMetaProgress(completed = 2, total = 2, incomplete = 0),
             metadata = mapOf(
                 10L to WatchMeta(listOf("AniLibria"), listOf(720), mapOf("AniLibria" to listOf(720))),
                 20L to WatchMeta(listOf("AniDUB"), listOf(1080), mapOf("AniDUB" to listOf(1080))),
@@ -52,6 +56,8 @@ class WatchPickerUiTest {
         ),
     )
     private var picked: Long? = null
+    private var retries = 0
+    private val differentStudio = WatchMeta(listOf("AniDUB Online"), listOf(2160), mapOf("AniDUB Online" to listOf(2160)))
 
     private fun open() {
         compose.setContent {
@@ -72,6 +78,7 @@ class WatchPickerUiTest {
                     search = search.copy(onChange = { query, show -> search = WatchSearchUi(query, show) }),
                     order = order.copy(
                         onExpand = { order = order.copy(expanded = it) },
+                        onRetry = { retries++ },
                         onChange = { voice, quality -> order = order.copy(voice = voice, quality = quality) },
                     ),
                 )
@@ -98,7 +105,7 @@ class WatchPickerUiTest {
     }
 
     @Test
-    fun prioritiesReorderTheRowsAndResetWithoutSelectingASource() {
+    fun qualityReordersButVoiceHidesOtherSourcesUntilReset() {
         open()
         compose.onNodeWithText("Сортировка").performClick()
         assertTrue(top("Первый") < top("Второй"))
@@ -107,12 +114,90 @@ class WatchPickerUiTest {
         assertTrue(top("Второй") < top("Первый"))
         compose.onNodeWithText("Озвучка").performClick()
         compose.onNodeWithText("AniLibria").performClick()
-        assertTrue(top("Первый") < top("Второй"))
+        compose.onNodeWithText("Первый").assertIsDisplayed()
+        compose.onNodeWithText("Второй").assertDoesNotExist()
+        compose.onNodeWithText("Все источники вместе").assertDoesNotExist()
         compose.onNodeWithText("Сбросить").performClick()
         compose.onNodeWithText("Сбросить").assertDoesNotExist()
         assertTrue(top("Первый") < top("Второй"))
         assertEquals(null, picked)
         compose.onNodeWithText("Второй").performClick()
         assertEquals(20L, picked)
+    }
+
+    @Test
+    fun onlyVerifiedMatchesAppearWhileOtherSourcesAreStillLoading() {
+        val known = order.metadata
+        order = order.copy(
+            voice = "AniDUB", expanded = true, loading = true,
+            metadata = emptyMap(), progress = WatchMetaProgress(completed = 0, total = 2, incomplete = 0),
+        )
+        open()
+        compose.onNodeWithText("Ищем озвучку «AniDUB»…", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNodeWithText("Второй").assertDoesNotExist()
+        compose.onNodeWithText("Все источники вместе").assertDoesNotExist()
+
+        compose.runOnIdle {
+            order = order.copy(
+                metadata = mapOf(20L to known.getValue(20L)),
+                progress = WatchMetaProgress(completed = 1, total = 2, incomplete = 0),
+            )
+        }
+        compose.onNodeWithText("Нашли «AniDUB»: 1. Ищем дальше…", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Проверено: 1 из 2").assertIsDisplayed()
+        compose.onNodeWithText("Второй").assertIsDisplayed()
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNode(hasScrollToIndexAction()).captureRoboImage("build/screenshots/02i_confirmed_dub.png")
+
+        compose.runOnIdle {
+            order = order.copy(
+                loading = false, metadata = known + (10L to differentStudio),
+                progress = WatchMetaProgress(completed = 2, total = 2, incomplete = 0),
+            )
+        }
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNodeWithText("Второй").performClick()
+        assertEquals(20L, picked)
+    }
+
+    @Test
+    fun noMatchesAndFailedInspectionsAreDistinctAndRetryDoesNotPickAnything() {
+        order = order.copy(
+            voice = "AniDUB", expanded = true,
+            metadata = order.metadata + (20L to differentStudio),
+        )
+        open()
+        compose.onNodeWithText("Озвучка «AniDUB» не найдена в проверенных сериях", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNodeWithText("Второй").assertDoesNotExist()
+        compose.onNodeWithText("Повторить проверку").assertDoesNotExist()
+
+        compose.runOnIdle {
+            order = order.copy(
+                metadata = emptyMap(), progress = WatchMetaProgress(completed = 2, total = 2, incomplete = 2),
+            )
+        }
+        compose.onNodeWithText("Не удалось проверить озвучки", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Повторить проверку").performClick()
+        assertEquals(1, retries)
+        assertEquals(null, picked)
+        compose.onNodeWithText("Сбросить").performClick()
+        compose.onNodeWithText("Первый").assertExists()
+        compose.onNodeWithText("Второй").assertExists()
+    }
+
+    @Test
+    fun manualResultIsNotTreatedAsConfirmedUntilTheFilterIsRemoved() {
+        order = order.copy(voice = "AniDUB", quality = -1)
+        open()
+        compose.onNode(hasSetTextAction()).performTextReplacement("Frieren")
+        compose.onNodeWithText("Найти").performClick()
+        compose.onNodeWithText("Ручной результат").assertDoesNotExist()
+        compose.onNodeWithText("Показать без фильтра").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Ручной результат").assertIsDisplayed()
+        assertEquals(null, order.voice)
+        assertEquals(-1, order.quality)
+        assertEquals(null, picked)
     }
 }

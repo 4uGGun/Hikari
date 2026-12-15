@@ -16,6 +16,9 @@ internal object IncluderSync {
     private const val FRAME = 160 // 10 ms
     private const val RANGE = 800 // ±8 seconds
     private const val MIN_OVERLAP = 600
+    private const val MIN_SAMPLES = MIN_OVERLAP * FRAME
+    private const val AGREEMENT_MS = 30L
+    private const val PARTS = 3
 
     data class Scene(val label: String, val startMs: Long)
     data class Match(val scene: Scene, val offsetMs: Long)
@@ -41,38 +44,81 @@ internal object IncluderSync {
         if (duration > 0) addScene("Середина серии", duration / 2 - WINDOW_MS / 2)
     }
 
+    /** A contradictory window suggests an edit or a different clock, not a single correctable delay. */
+    private sealed interface Evidence {
+        data object Conflict : Evidence
+        data class Aligned(val offset: Long, val strong: Boolean) : Evidence
+    }
+
     suspend fun findMatch(
         scenes: List<Scene>,
         progress: (Scene, Int) -> Unit,
         failed: (Scene, Exception?) -> Unit,
         samples: suspend (startMs: Long, dub: Boolean) -> FloatArray,
     ): Match? {
+        var first: Match? = null
         for ((index, scene) in scenes.withIndex()) {
             progress(scene, index)
             try {
-                // Each slow source gets a limit. A failed seek at the end must not block the opening.
-                val pair = withTimeoutOrNull(18_000) {
+                // One decoder at a time. Four attempts fit inside the player's overall 55 s limit.
+                val pair = withTimeoutOrNull(12_000) {
                     val reference = samples(scene.startMs, false)
-                    if (reference.size < MIN_OVERLAP * FRAME) reference to FloatArray(0)
-                    else reference to samples(scene.startMs, true)
+                    if (reference.size < MIN_SAMPLES) return@withTimeoutOrNull null
+                    if (reference.none { abs(it) > 0.0001f }) return@withTimeoutOrNull reference to null
+                    val dub = samples(scene.startMs, true)
+                    if (dub.size < MIN_SAMPLES) return@withTimeoutOrNull null
+                    reference to dub
                 }
-                if (pair == null || minOf(pair.first.size, pair.second.size) < MIN_OVERLAP * FRAME) {
+                if (pair == null) {
                     failed(scene, null)
                     continue
                 }
-                val shift = withContext(Dispatchers.Default) { offsetMs(pair.first, pair.second) }
-                if (shift != null) return Match(scene, shift)
+                val dub = pair.second ?: continue // No second read for a silent reference.
+                val evidence = withContext(Dispatchers.Default) { analyse(pair.first, dub) } ?: continue
+                if (evidence !is Evidence.Aligned) return null
+                val match = Match(scene, evidence.offset)
+                // A short clip can have just one window; all three parts must independently agree.
+                if (scenes.size == 1) return match.takeIf { evidence.strong }
+                val previous = first
+                if (previous != null) {
+                    // Prefer the scene closest to playback. A conflicting cut vetoes even a strong peak.
+                    return previous.takeIf { abs(it.offsetMs - match.offsetMs) <= AGREEMENT_MS }
+                }
+                first = match
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 failed(scene, e)
             }
         }
+        // A matching opening alone cannot prove how the rest of an episode is edited.
         return null
     }
 
+    /** Prefix sums let the global and three local Pearson scores share a single dot product pass. */
+    private class Band(val values: DoubleArray) {
+        private val sums = DoubleArray(values.size + 1)
+        private val squares = DoubleArray(values.size + 1)
+
+        init {
+            for (i in values.indices) {
+                sums[i + 1] = sums[i] + values[i]
+                squares[i + 1] = squares[i] + values[i] * values[i]
+            }
+        }
+
+        fun correlation(b: Band, start: Int, end: Int, lag: Int, xy: Double): Double {
+            val n = (end - start).toDouble()
+            val x = sums[end] - sums[start]
+            val y = b.sums[end + lag] - b.sums[start + lag]
+            val vx = squares[end] - squares[start] - x * x / n
+            val vy = b.squares[end + lag] - b.squares[start + lag] - y * y / n
+            return if (vx > 1.0 && vy > 1.0) (xy - x * y / n) / sqrt(vx * vy) else 0.0
+        }
+    }
+
     // Positive changes in log energy. Separate low and high frequencies so speech does not mask effects.
-    private fun attacks(pcm: FloatArray): Array<DoubleArray> {
+    private fun attacks(pcm: FloatArray): Array<Band> {
         val frames = pcm.size / FRAME
         val bands = Array(3) { DoubleArray(frames) }
         var low = 0.0
@@ -93,41 +139,61 @@ internal object IncluderSync {
                 band[i] = if (i < 3) 0.0 else (band[i] - (band[i-1] + band[i-2] + band[i-3]) / 3).coerceIn(0.0, 3.0)
             }
         }
-        return bands
+        return Array(bands.size) { Band(bands[it]) }
     }
 
-    fun offsetMs(reference: FloatArray, dub: FloatArray): Long? {
+    private data class Peak(val index: Int, val score: Double, val margin: Double)
+
+    private fun peak(scores: DoubleArray): Peak {
+        var best = 0
+        for (i in scores.indices) if (scores[i] > scores[best]) best = i
+        var other = 0.0
+        for (i in scores.indices) if (abs(i - best) > 8) other = maxOf(other, scores[i])
+        return Peak(best, scores[best], scores[best] - other)
+    }
+
+    fun offsetMs(reference: FloatArray, dub: FloatArray): Long? =
+        (analyse(reference, dub) as? Evidence.Aligned)?.offset
+
+    private fun analyse(reference: FloatArray, dub: FloatArray): Evidence? {
         val n = minOf(reference.size, dub.size) / FRAME
         if (n < MIN_OVERLAP) return null
         val a = attacks(reference)
         val b = attacks(dub)
         val range = minOf(RANGE, n - MIN_OVERLAP)
-        fun score(lag: Int, part: Int = -1): Double {
+        val scores = DoubleArray(2 * range + 1)
+        val parts = Array(PARTS) { DoubleArray(scores.size) }
+        for (lag in -range..range) {
+            val index = lag + range
             val from = maxOf(-lag, 0)
             val length = n - abs(lag)
-            val start = if (part < 0) from else from + length * part / 3
-            val end = if (part < 0) from + length else from + length * (part + 1) / 3
-            var total = 0.0
             for (k in a.indices) {
-                var sx = 0.0; var sy = 0.0; var xx = 0.0; var yy = 0.0; var xy = 0.0
-                for (i in start until end) {
-                    val x = a[k][i]
-                    val y = b[k][i + lag]
-                    sx += x; sy += y; xx += x*x; yy += y*y; xy += x*y
+                val x = a[k].values
+                val y = b[k].values
+                var total = 0.0
+                var start = from
+                for (p in parts.indices) {
+                    val end = from + length * (p + 1) / PARTS
+                    var xy = 0.0
+                    for (i in start until end) xy += x[i] * y[i + lag]
+                    parts[p][index] += a[k].correlation(b[k], start, end, lag, xy) / a.size
+                    total += xy
+                    start = end
                 }
-                val count = (end - start).toDouble()
-                val vx = xx - sx*sx/count
-                val vy = yy - sy*sy/count
-                if (vx > 1.0 && vy > 1.0) total += (xy - sx*sy/count) / sqrt(vx*vy)
+                scores[index] += a[k].correlation(b[k], from, from + length, lag, total) / a.size
             }
-            return total / a.size
         }
-        val scores = DoubleArray(2 * range + 1) { score(it - range) }
-        val best = scores.indices.maxBy { scores[it] }
-        val other = scores.indices.filter { abs(it - best) > 8 }.maxOfOrNull { scores[it] } ?: 0.0
-        if (scores[best] < 0.23 || scores[best] - other < 0.075) return null
-        val lag = best - range
-        if ((0..2).count { score(lag, it) >= 0.17 } < 2) return null
-        return lag * 10L
+        val best = peak(scores)
+        if (best.score < 0.23 || best.margin < 0.075) return null
+        // Search each third independently, rather than only testing the single global lag.
+        // Two agreeing thirds suffice through dialogue; a confident conflicting third vetoes it.
+        // A broad peak may support an exact lag, but cannot be the only decisive evidence.
+        val local = parts.map(::peak).filter { it.score >= 0.20 && (it.margin >= 0.055 || it.index == best.index) }
+        if (local.size < 2 || local.none { it.margin >= 0.055 }) return null
+        val low = minOf(best.index, local.minOf { it.index })
+        val high = maxOf(best.index, local.maxOf { it.index })
+        if ((high - low) * 10L > AGREEMENT_MS) return Evidence.Conflict
+        val strong = local.size == PARTS && local.all { it.margin >= 0.055 } && best.score >= 0.40 && best.margin >= 0.14
+        return Evidence.Aligned((best.index - range) * 10L, strong)
     }
 }

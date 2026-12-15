@@ -2,6 +2,7 @@ package app.hikari.ui.player
 
 import eu.kanade.tachiyomi.animesource.model.ChapterType
 import eu.kanade.tachiyomi.animesource.model.TimeStamp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.delay
@@ -35,21 +36,26 @@ class IncluderSyncTest {
         }
     }
 
-    @Test fun findsEndingAfterSilentDialogueAndStopsReading() = runBlocking {
+    @Test fun confirmsMusicInTwoScenesAndSkipsTheDubReadForSilence() = runBlocking {
         val marks = listOf(TimeStamp(1350.0, 1440.0, "ED", ChapterType.Ending),
             TimeStamp(80.0, 170.0, "OP", ChapterType.Opening))
         val scenes = IncluderSync.scenes(380_000, 1440_000, marks)
         assertEquals(listOf(374_000L, 1386_000L, 116_000L, 711_000L), scenes.map { it.startMs })
-        val music = scene(15)
+        val ending = scene(15)
+        val opening = scene(16)
+        var reads = 0
         val visited = mutableListOf<String>()
         val result = IncluderSync.findMatch(scenes, { s, _ -> visited.add(s.label) }, { _, _ -> fail() }) { start, dub ->
+            reads++
+            val music = if (start == 1386_000L) ending else opening
             when {
-                start != 1386_000L -> FloatArray(music.size)
+                start == 374_000L -> FloatArray(music.size)
                 !dub -> music
-                else -> FloatArray(music.size) { music.getOrNull(it - 4040 * 16) ?: 0f }
+                else -> shifted(music, 4040)
             }
         }
-        assertEquals(listOf("Текущая сцена", "Эндинг"), visited)
+        assertEquals(listOf("Текущая сцена", "Эндинг", "Опенинг"), visited)
+        assertEquals(5, reads)
         assertEquals(4040L, result?.offsetMs)
     }
 
@@ -70,6 +76,74 @@ class IncluderSyncTest {
         assertEquals(listOf(0L), IncluderSync.scenes(9000, 12500, emptyList()).map { it.startMs })
         assertEquals(listOf(144_000L, 0L), IncluderSync.scenes(150_000, -1, emptyList()).map { it.startMs })
         assertEquals(3, IncluderSync.scenes(54_000, 1440_000, emptyList()).size)
+    }
+
+    private fun shifted(input: FloatArray, ms: Int) =
+        FloatArray(input.size) { input.getOrNull(it - ms * 16) ?: 0f }
+
+    @Test fun rejectsAnEditOrDriftWithinOneScene() {
+        val reference = scene(50)
+        val cut = FloatArray(reference.size) { i ->
+            reference[if (i < reference.size * 2 / 3) i else i - 400 * 16]
+        }
+        val drift = FloatArray(reference.size) { i ->
+            reference[i - (90.0 * 16 * i / reference.size).toInt()]
+        }
+        assertNull(IncluderSync.offsetMs(reference, cut))
+        assertNull(IncluderSync.offsetMs(reference, drift))
+    }
+
+    @Test fun closeOffsetsPreferCurrentSceneAndDoNotReadMoreWindows() = runBlocking {
+        val scenes = IncluderSync.scenes(380_000, 1440_000, emptyList())
+        val first = scene(18)
+        val last = scene(19)
+        var reads = 0
+        val match = IncluderSync.findMatch(scenes, { _, _ -> }, { _, _ -> fail() }) { start, dub ->
+            reads++
+            val current = start == scenes.first().startMs
+            val reference = if (current) first else last
+            if (dub) shifted(reference, if (current) -770 else -760) else reference
+        }
+        assertEquals(-770L, match?.offsetMs)
+        assertEquals(4, reads)
+    }
+
+    @Test fun cancellationDoesNotAdvanceToTheNextWindow() = runBlocking {
+        val cancel = CancellationException("changed episode")
+        val scenes = IncluderSync.scenes(380_000, 1440_000, emptyList())
+        val thrown = runCatching {
+            IncluderSync.findMatch(scenes, { _, i -> assertEquals(0, i) }, { _, _ -> fail() }) { _, _ -> throw cancel }
+        }.exceptionOrNull()
+        assertTrue(thrown is CancellationException)
+    }
+
+    @Test fun conflictingOffsetsAcrossScenesCannotProduceOneShift() = runBlocking {
+        val scenes = IncluderSync.scenes(380_000, 1440_000, emptyList())
+        val current = scene(12)
+        val ending = scene(13)
+        var visited = 0
+        val result = IncluderSync.findMatch(scenes, { _, _ -> visited++ }, { _, _ -> fail() }) { start, dub ->
+            val atCurrent = start == scenes.first().startMs
+            val reference = if (atCurrent) current else ending
+            if (dub) shifted(reference, if (atCurrent) 200 else 360) else reference
+        }
+        assertNull(result)
+        assertEquals(2, visited)
+    }
+
+    @Test fun aShortClipNeedsStrongLocalAgreementAndAnIsolatedOpeningIsNotEnough() = runBlocking {
+        val music = scene(21)
+        val scenes = IncluderSync.scenes(380_000, 1440_000, emptyList())
+        suspend fun match(windows: List<IncluderSync.Scene>) =
+            IncluderSync.findMatch(windows, { _, _ -> }, { _, _ -> fail() }) { start, dub ->
+                when {
+                    start != scenes[2].startMs -> FloatArray(music.size)
+                    dub -> shifted(music, -220)
+                    else -> music
+                }
+            }
+        assertNull(match(scenes))
+        assertEquals(-220L, match(listOf(scenes[2]))?.offsetMs)
     }
 
     @Test fun skipsSilenceUnrelatedScenesAndRepetitiveBeats() {

@@ -236,10 +236,36 @@ fun DetailsScreen(
     val displayOptions = remember(state.options, watchMetadata, watchVoice, watchQuality) {
         sortedWatchOptions(state.options, watchMetadata, watchVoice, watchQuality)
     }
-    // Only inspect streams on demand. A late source can join a sort already in use.
+    val metadataLoading by vm.watchMetadataLoading.collectAsStateWithLifecycle()
+    val progress by vm.watchMetadataProgress.collectAsStateWithLifecycle()
+    val catalogVoices by vm.catalogVoices.collectAsStateWithLifecycle()
+    val voicesLoading by vm.catalogVoicesLoading.collectAsStateWithLifecycle()
+    // A requested dub can require looking past the first sampled episode. Late sources join in place.
     if ((picker && sortingOpen) || watchVoice != null || watchQuality != null) {
-        LaunchedEffect(state.options) { vm.loadWatchMetadata(state.options) }
+        LaunchedEffect(state.options, watchVoice) { vm.loadWatchMetadata(state.options, voice = watchVoice) }
     }
+    val watchOrder = WatchOrderUi(
+        voice = watchVoice,
+        quality = watchQuality,
+        voices = remember(catalogVoices, watchMetadata) { watchVoices(catalogVoices, watchMetadata) },
+        metadata = watchMetadata,
+        loading = metadataLoading || state.search.running || state.options.any { it.loading },
+        catalogLoading = voicesLoading,
+        progress = progress,
+        expanded = sortingOpen,
+        onExpand = { sortingOpen = it },
+        onChange = { voice, quality ->
+            watchVoice = voice
+            watchQuality = quality
+            // Show the new leaders, but never interrupt a swipe as late metadata arrives.
+            sourceScroll.requestScrollToItem(0)
+        },
+        onRetry = {
+            if (auto.sources.any { it.error != null }) vm.findSources(force = true)
+            vm.loadWatchMetadata(state.options, retry = true, voice = watchVoice)
+        },
+    )
+    val filterStatus = watchOrder.filterStatus(auto, displayOptions)
     // The episode of «Все» whose source is being chosen, by number — so the sheet stays live.
     var choosingFor by rememberSaveable { mutableStateOf<Float?>(null) }
     var coverBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -307,6 +333,9 @@ fun DetailsScreen(
             onOpenPicker = { picker = true },
             displayOptions = displayOptions,
             sourceScroll = sourceScroll,
+            voiceStatus = if (filterStatus == null) null else {
+                { VoiceFilterNotice(filterStatus, watchOrder.onRetry, onClear = { watchOrder.onChange(null, watchQuality) }) }
+            },
             onOpenSources = onOpenSources,
             look = pageLook,
             onCustomize = { customizing = true },
@@ -359,9 +388,6 @@ fun DetailsScreen(
     }
     if (picker) {
         val title = state.catalog?.title ?: state.anime?.title.orEmpty()
-        val catalogVoices by vm.catalogVoices.collectAsStateWithLifecycle()
-        val voicesLoading by vm.catalogVoicesLoading.collectAsStateWithLifecycle()
-        val metadataLoading by vm.watchMetadataLoading.collectAsStateWithLifecycle()
         LaunchedEffect(state.anime?.id) { if (state.isCatalog) vm.loadCatalogVoices() }
         SourcePickerSheet(
             title = title,
@@ -376,21 +402,7 @@ fun DetailsScreen(
                     manualVisible = visible
                 },
             ),
-            order = WatchOrderUi(
-                voice = watchVoice,
-                quality = watchQuality,
-                voices = remember(catalogVoices, watchMetadata) { watchVoices(catalogVoices, watchMetadata) },
-                metadata = watchMetadata,
-                loading = voicesLoading || metadataLoading,
-                expanded = sortingOpen,
-                onExpand = { sortingOpen = it },
-                onChange = { voice, quality ->
-                    watchVoice = voice
-                    watchQuality = quality
-                    // Show the new leaders, but never interrupt a swipe as late metadata arrives.
-                    sourceScroll.requestScrollToItem(0)
-                },
-            ),
+            order = watchOrder,
             selected = state.linked?.id,
             showAll = state.showAll,
             onSelect = {
@@ -415,7 +427,7 @@ fun DetailsScreen(
             onDismiss = { picker = false },
         )
     }
-    val choosing = choosingFor?.let { n -> state.merged.firstOrNull { it.number == n } }
+    val choosing = choosingFor?.takeIf { filterStatus == null }?.let { n -> state.merged.firstOrNull { it.number == n } }
     if (choosing != null) {
         EpisodeSourceSheet(
             episode = choosing,
@@ -506,8 +518,11 @@ fun DetailsContent(
     onChooseCatalogList: ((app.hikari.catalog.CatalogAnime) -> Unit)? = null,
     displayOptions: List<SourceOption> = state.options,
     sourceScroll: LazyListState = rememberLazyListState(),
+    voiceStatus: (@Composable () -> Unit)? = null,
 ) {
     val anime = state.anime
+    val needsSource = needsWatchSource(state.isCatalog && voiceStatus != null, state.showAll, state.linked?.id, displayOptions)
+    val action = mainAction(state, chooseSource = needsSource)
     fun runAction(action: MainAction) {
         when (action.kind) {
             MainAction.Kind.PLAY -> state.target?.let(onPlay)
@@ -532,7 +547,6 @@ fun DetailsContent(
                 if (anime == null) return@LazyColumn
                 item(key = "actions") {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val action = mainAction(state)
                         PrimaryButton(
                             text = action.text,
                             onClick = { runAction(action) },
@@ -657,11 +671,13 @@ fun DetailsContent(
                                 onOpenOption = onOpenOptionPage,
                                 options = displayOptions,
                                 sourceScroll = sourceScroll,
+                                voiceStatus = voiceStatus,
                                 onOpenSources = onOpenSources,
                                 onRetry = onRefresh,
                             )
                         }
                     }
+                    if (needsSource) return
                     if (state.isCatalog && state.showAll) {
                         item(key = "episodesHeader") {
                             EpisodesHeader(state, onSort, onMarkAll)
@@ -784,7 +800,6 @@ fun DetailsContent(
             }
         }
         if (anime != null && look.floatingPlay) {
-            val action = mainAction(state)
             AnimatedVisibility(
                 visible = buttonGone && action.kind != MainAction.Kind.NONE,
                 enter = slideInVertically { it * 2 } + fadeIn(),

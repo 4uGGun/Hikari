@@ -49,7 +49,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -118,9 +120,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -210,14 +215,13 @@ internal class ControlEnv(
     fun available(control: PlayerControl): Boolean {
         if (shortsMode && control in setOf(
                 PlayerControl.Prev, PlayerControl.Next, PlayerControl.NextLabeled, PlayerControl.Episodes,
-                PlayerControl.External, PlayerControl.Pip, PlayerControl.Rotate, PlayerControl.Skip, PlayerControl.Includer,
+                PlayerControl.External, PlayerControl.Pip, PlayerControl.Rotate, PlayerControl.Skip,
             )
         ) return false
         return when (control) {
         PlayerControl.Quality -> state.hosters.isNotEmpty()
-        PlayerControl.Includer -> state.playback != null
         // A torrent has no dubs: its slot is the audio track of the release that plays.
-        PlayerControl.Dub -> state.playback?.mix != null || if (state.torrentSource) state.playback != null else choices.multiDub
+        PlayerControl.Dub -> choices.multiDub || (!shortsMode && state.playback != null)
         // The torrent's dubs in files of their own count before they are loaded.
         PlayerControl.Audio -> (!state.torrentSource || state.playback?.mix != null) &&
             (snapshot.tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.sumOf { it.length } > 1 || state.externalAudio.isNotEmpty())
@@ -234,14 +238,11 @@ internal class ControlEnv(
     fun perform(control: PlayerControl) {
         val step = settings.seekStepSec.coerceAtLeast(1) * 1000L
         when (control) {
-            PlayerControl.Includer -> onPanel(PlayerPanel.Includer)
             PlayerControl.Quality -> onPanel(when {
-                state.playback?.mix != null -> PlayerPanel.Includer
                 choices.multiDub -> PlayerPanel.QualityPick
                 else -> PlayerPanel.Quality
             })
             PlayerControl.Dub -> onPanel(when {
-                state.playback?.mix != null -> PlayerPanel.Includer
                 state.torrentSource -> PlayerPanel.Audio
                 else -> PlayerPanel.Dub
             })
@@ -273,7 +274,6 @@ internal class ControlEnv(
 
     /** What the button shows right now, for the «Ещё» menu. */
     fun value(control: PlayerControl): String? = when (control) {
-        PlayerControl.Includer -> state.playback?.mix?.summary ?: "Видео и озвучка из разных источников"
         PlayerControl.Quality -> if (choices.multiDub || state.playback?.mix != null) qualityText else state.playback?.video?.videoTitle?.takeIf { it.isNotBlank() }
         PlayerControl.Dub -> state.playback?.mix?.audio?.choice?.label ?: if (state.torrentSource) "Аудиодорожка" else playing?.dub
         PlayerControl.Speed -> speedText(snapshot.speed)
@@ -306,6 +306,10 @@ internal fun Controls(
     fun shown(zone: PlayerZone) = layout.items(zone).filter(env::available)
     val seekStart = shown(PlayerZone.SeekStart)
     val seekEnd = shown(PlayerZone.SeekEnd)
+    val bottomStart = shown(PlayerZone.BottomStart)
+    val bottomEnd = shown(PlayerZone.BottomEnd)
+    val hasAbove = seekStart.isNotEmpty() || seekEnd.isNotEmpty()
+    val hasBelow = bottomStart.isNotEmpty() || bottomEnd.isNotEmpty()
     val seekEndScroll = rememberScrollState()
     LaunchedEffect(seekEndScroll.maxValue) { seekEndScroll.scrollTo(seekEndScroll.maxValue) }
 
@@ -388,12 +392,14 @@ internal fun Controls(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .windowInsetsPadding(cutout)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 14.dp),
             ) {
-                if (showCenter && (seekStart.isNotEmpty() || seekEnd.isNotEmpty())) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (!showCenter) return@Column
+                // The buttons and track share a bottom anchor, even when the lower row disappears.
+                val aboveTrack: @Composable () -> Unit = {
+                    if (hasAbove) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f)) {
                             Row(
                                 Modifier.align(Alignment.CenterStart).horizontalScroll(rememberScrollState()),
@@ -414,7 +420,7 @@ internal fun Controls(
                         }
                     }
                 }
-                if (showCenter && state.playback != null && settings.showSeekBar) {
+                if (state.playback != null && settings.showSeekBar) {
                     SeekBar(
                         position = snapshot.position,
                         duration = snapshot.duration,
@@ -422,18 +428,20 @@ internal fun Controls(
                         timestamps = state.chapters,
                         onScrubbing = onScrubbing,
                         onSeek = onSeekTo,
+                        aboveTrack = aboveTrack,
                     )
-                } else if (showCenter) {
-                    Spacer(Modifier.height(8.dp))
+                } else {
+                    aboveTrack()
+                    if (hasAbove && hasBelow) Spacer(Modifier.height(8.dp))
                 }
-                if (showCenter) {
+                if (hasBelow) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            shown(PlayerZone.BottomStart).forEach { ControlItem(env, it, center = false) }
+                            bottomStart.forEach { ControlItem(env, it, center = false) }
                         }
                         Spacer(Modifier.weight(1f))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            shown(PlayerZone.BottomEnd).forEach { ControlItem(env, it, center = false) }
+                            bottomEnd.forEach { ControlItem(env, it, center = false) }
                         }
                     }
                 }
@@ -474,14 +482,13 @@ private fun ControlItem(env: ControlEnv, control: PlayerControl, center: Boolean
                 onClick = { env.perform(PlayerControl.Quality) },
             )
         }
-        PlayerControl.Includer -> GlassChip(control.title, control.icon()) { env.perform(control) }
         PlayerControl.Dub -> if (state.playback?.mix != null) {
             GlassChip(shorten(state.playback.mix.audio.choice.label, 16), Icons.Rounded.RecordVoiceOver) { env.perform(control) }
         } else if (state.torrentSource) {
             GlassChip(text = "Аудиодорожка", icon = Icons.Rounded.Audiotrack, onClick = { env.onPanel(PlayerPanel.Audio) })
         } else {
             GlassChip(
-                text = env.playing?.dub?.let { shorten(it, 16) } ?: "Озвучка",
+                text = env.playing?.dub?.takeIf { it.isNotBlank() }?.let { shorten(it, 16) } ?: "Озвучка",
                 icon = Icons.Rounded.RecordVoiceOver,
                 onClick = { env.onPanel(PlayerPanel.Dub) },
             )
@@ -628,6 +635,7 @@ private fun SeekBar(
     timestamps: List<TimeStamp>,
     onScrubbing: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
+    aboveTrack: @Composable () -> Unit,
 ) {
     val colors = Hikari.colors
     var scrub by remember { mutableStateOf<Float?>(null) }
@@ -636,14 +644,15 @@ private fun SeekBar(
     val bufferedFraction = if (enabled) (buffered.toFloat() / duration).coerceIn(0f, 1f) else 0f
     val thick by animateDpAsState(if (scrub != null) 7.dp else 4.dp, label = "track")
     val thumb by animateDpAsState(if (scrub != null) 10.dp else 7.dp, label = "thumb")
-    val density = LocalDensity.current
 
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val widthPx = with(density) { maxWidth.toPx() }
+    Column(Modifier.fillMaxWidth()) {
         val currentScrub = scrub
-        if (currentScrub != null && enabled) {
-            val bubbleWidth = 76.dp
-            val x = with(density) { (currentScrub * widthPx).toDp() } - bubbleWidth / 2
+        // Float the scrub preview above the whole row. It must not reserve space or move the track.
+        if (currentScrub != null && enabled) BoxWithConstraints(
+            Modifier.fillMaxWidth().height(0.dp).wrapContentHeight(Alignment.Bottom, unbounded = true),
+        ) {
+            val bubbleWidth = minOf(76.dp, maxWidth)
+            val x = maxWidth * currentScrub - bubbleWidth / 2
             Text(
                 formatTime((currentScrub * duration).toLong()),
                 style = MaterialTheme.typography.labelLarge,
@@ -657,11 +666,23 @@ private fun SeekBar(
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
         }
+        aboveTrack()
         Canvas(
             Modifier
-                .padding(top = 30.dp)
+                .padding(top = 4.dp)
                 .fillMaxWidth()
                 .height(28.dp)
+                .semantics {
+                    contentDescription = "Позиция воспроизведения"
+                    if (enabled) {
+                        progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+                        setProgress { value ->
+                            if (!value.isFinite()) return@setProgress false
+                            onSeek((value.coerceIn(0f, 1f) * duration).toLong())
+                            true
+                        }
+                    }
+                }
                 .pointerInput(duration) {
                     if (!enabled) return@pointerInput
                     detectTapGestures { offset ->

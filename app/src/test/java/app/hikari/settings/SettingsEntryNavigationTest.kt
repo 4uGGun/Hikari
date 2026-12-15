@@ -37,6 +37,12 @@ class SettingsEntryNavigationTest {
         }
     }
 
+    @Test fun launcherIconsOpenTheirOwnSettingsGroup() {
+        showSettings()
+        compose.onNodeWithText("Иконка приложения").performClick()
+        compose.runOnIdle { assertEquals(listOf("ICON"), destinations) }
+    }
+
     @Test fun appearanceOpensOnlyTheThemeEditor() {
         showSettings()
         compose.onNodeWithText("Оформление").performClick()

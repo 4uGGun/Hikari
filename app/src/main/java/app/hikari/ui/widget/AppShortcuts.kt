@@ -14,9 +14,19 @@ object AppShortcuts {
     private const val TAG = "Shortcuts"
 
     @Volatile private var lastKey: String? = null
+    private var lastRow: ContinueRow? = null
+
+    /** Android associates the shortcuts with the active launcher alias. */
+    @Synchronized
+    fun onLauncherChanged(context: Context) {
+        lastKey = null
+        update(context, lastRow)
+    }
 
     /** [next] is the title for «Продолжить»; without one the shortcut isn't shown. Same set twice — nothing is done. */
+    @Synchronized
     fun update(context: Context, next: ContinueRow?) {
+        lastRow = next
         val key = next?.let { "${it.ownerId}|${it.title}" }.orEmpty()
         if (key == lastKey) return
         lastKey = key

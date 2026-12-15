@@ -3,6 +3,7 @@ package app.hikari.ui.settings
 /** Top-level groups shown inside the «Настройки» screen. */
 enum class SettingsCategory(val title: String, val description: String) {
     APPEARANCE("Оформление", "Тема и цвета"),
+    ICON("Иконка приложения", "Значок на рабочем столе"),
     CATALOG("Каталог и профиль", "Shikimori, оценки и описание"),
     SOURCES("Источники", "Расширения и поиск"),
     TORRENTS("Торренты", "TorrServer и загрузки"),

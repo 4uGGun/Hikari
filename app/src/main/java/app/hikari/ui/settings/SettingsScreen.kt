@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Notifications
@@ -345,6 +346,10 @@ fun SettingsContent(
     val bottom = LocalBottomBarPadding.current
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(category?.title ?: "Настройки", onBack = onBack)
+        if (category == SettingsCategory.ICON) {
+            LauncherIconPicker(bottom)
+            return@Column
+        }
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottom),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -583,6 +588,7 @@ fun NavRow(title: String, subtitle: String?, onClick: () -> Unit) {
     ) {
         val icon = when (title) {
             "Оформление" -> Icons.Rounded.Palette
+            SettingsCategory.ICON.title -> Icons.Rounded.Apps
             "Каталог и профиль" -> Icons.Rounded.TravelExplore
             "Источники" -> Icons.Rounded.Extension
             "Торренты", "Резервные копии" -> Icons.Rounded.CloudDownload

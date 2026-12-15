@@ -99,6 +99,57 @@ class IncluderVisualFingerprintTest {
         assertEquals(100L, match.resolutionMs)
     }
 
+    /** Burnt-in text and a provider logo vary independently of the picture. */
+    private fun overlaid(scene: Int, time: Long, index: Int, letterbox: Boolean = false): VideoFrame {
+        val original = frame(scene, time, 256, 256, grade = true)
+        val data = ByteArray(32 * 32) { i ->
+            val x = i % 32
+            val y = i / 32
+            when {
+                y in 25..30 && x in 3..28 -> if ((index + x * y) % 3 == 0) 10 else 250.toByte()
+                y < 5 && x > 22 -> if ((x + y) % 3 == 1) 30 else 245.toByte()
+                letterbox && y !in 3..28 -> 0
+                letterbox -> original.luma[((y - 3) * 256 / 26 + 4) * 256 + x * 8 + 4]
+                else -> original.luma[(19 + y * 7) * 256 + 19 + x * 7] // 6.25% zoom on every edge.
+            }
+        }
+        return VideoFrame(time, data)
+    }
+
+    @Test
+    fun aShortWindowCanMatchAcrossLogoSubtitlesZoomAndLetterboxing() {
+        val picture = frames(16)
+        for (matte in listOf(false, true)) {
+            val dub = picture.mapIndexed { i, frame -> overlaid(i, frame.timeMs + 375, i, matte) }
+            val result = requireNotNull(IncluderVisualFingerprint.match(picture, dub))
+            assertEquals(375L, result.offsetMs)
+            assertTrue(result.confidence >= 0.77 && result.coverage >= 0.35)
+        }
+    }
+
+    @Test
+    fun aLargeOffsetUsesOnlyTheTimeBothReleasesCouldShowTheSameContent() {
+        val picture = List(40) { i -> frame(i, 20_000 + i * 100L) }
+        val dub = List(40) { i -> frame(i - 27, 20_000 + i * 100L) }
+        val clipped = requireNotNull(IncluderVisualFingerprint.match(picture, dub))
+        assertEquals(2_700L, clipped.offsetMs)
+        assertTrue(clipped.coverage > 0.80)
+        val shifted = picture.map { it.copy(timeMs = it.timeMs + 34_000) }
+        assertNull(IncluderVisualFingerprint.match(picture, shifted))
+        assertEquals(34_000L, IncluderVisualFingerprint.match(picture, shifted, 60_000)?.offsetMs)
+    }
+
+    @Test
+    fun subtitlesOverAStillOrRepeatedShotAndSharedOpeningOnlyAreNotAnchors() {
+        for (period in listOf(1, 3)) {
+            val loop = List(24) { i -> overlaid(i % period, i * 100L, i) }
+            assertNull(IncluderVisualFingerprint.match(loop, loop))
+        }
+        val picture = frames()
+        val otherEpisode = picture.mapIndexed { i, f -> if (i < 8) f else frame(i + 100, f.timeMs) }
+        assertNull(IncluderVisualFingerprint.match(picture, otherEpisode))
+    }
+
     @Test
     fun badOrDuplicateTimestampsAndInvalidPlanesDoNotManufactureEvidence() {
         val sample = frames()

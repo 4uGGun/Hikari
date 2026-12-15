@@ -40,16 +40,24 @@ import java.util.concurrent.TimeUnit
 
 internal const val SYNC_FRAME_WINDOW_MS = 4_000L
 private const val STEP_MS = 100L
-private const val FRAME_TIMEOUT_MS = 4_000L
+private const val FRAME_TIMEOUT_MS = 2_400L
 private const val SIDE = 32
 private val audioFiles = setOf("mka", "m4a", "aac", "mp3", "oga", "opus", "flac", "wav")
 private val torrentId = Regex("[0-9a-fA-F]{40}")
 
-/** Only an already opened file on the active built-in server, not a magnet or an arbitrary local URL. */
-internal fun isSyncTorrent(stream: IncluderStream, url: HttpUrl, activeBase: String?): Boolean {
+/** Never drop a scoped client, or turn a local service URL into an ordinary HTTP probe. */
+internal fun isSyncHttp(stream: IncluderStream, url: HttpUrl): Boolean =
+    url.username.isEmpty() && url.password.isEmpty() && url.host != "localhost" &&
+        !url.host.endsWith(".localhost") && url.host != "::1" && url.host != "0.0.0.0" &&
+        !url.host.startsWith("127.") && !TorrServerClient.isStream(url) &&
+        (stream.client != null || HikariSource.declaredDub(stream.video) == null)
+
+/** Only an already opened file on the active configured server, never an arbitrary local URL. */
+internal fun isSyncTorrent(stream: IncluderStream, url: HttpUrl, activeBase: String?, local: Boolean = true): Boolean {
     if (activeBase == null || stream.client != null || stream.headers.isNotEmpty()) return false
     val (base, hash) = TorrServerClient.streamTarget(url.toString()) ?: return false
-    if (url.scheme != "http" || url.host != "127.0.0.1" || base != activeBase ||
+    if (base != activeBase || (local && (url.scheme != "http" || url.host != "127.0.0.1")) ||
+        url.username.isNotEmpty() || url.password.isNotEmpty() ||
         !TorrServerClient.isStream(url) || !url.encodedPath.startsWith("/stream/") ||
         url.querySize != 3 || url.queryParameter("index")?.toIntOrNull()?.let { it > 0 } != true ||
         !torrentId.matches(hash) || !stream.choice.torrent
@@ -74,7 +82,11 @@ internal suspend fun captureSyncFrames(
     asHls: Boolean,
     startMs: Long,
     torrentClient: OkHttpClient? = null,
+    limit: SyncReadLimit = SyncReadLimit(),
 ): List<VideoFrame> = withContext(Dispatchers.Main.immediate) {
+    if (startMs !in 0L..Long.MAX_VALUE / 1_000 - SYNC_FRAME_WINDOW_MS || limit.exhausted) {
+        return@withContext emptyList()
+    }
     val url = stream.video.videoUrl.toHttpUrlOrNull() ?: return@withContext emptyList()
     val mime = if (asHls) MimeTypes.APPLICATION_M3U8 else stream.mime ?: StreamProbe.guessMime(stream.video.videoUrl)
     if (mime?.startsWith("audio/", ignoreCase = true) == true ||
@@ -84,20 +96,27 @@ internal suspend fun captureSyncFrames(
     val torrent = stream.choice.torrent || stream.torrentHash != null
     val client = if (torrent) {
         val active = context.applicationContext.container.torrServer.status.value
-        if (!isSyncTorrent(stream, url, active.base?.takeIf { active.running && active.local })) return@withContext emptyList()
+        if (!isSyncTorrent(stream, url, active.base?.takeIf { active.running }, active.local)) {
+            return@withContext emptyList()
+        }
         torrentClient ?: return@withContext emptyList()
     } else {
-        if (url.host == "localhost" || url.host.endsWith(".localhost") || url.host == "::1" ||
-            url.host == "0.0.0.0" || url.host.startsWith("127.") ||
-            (stream.client == null && HikariSource.declaredDub(stream.video) != null)
-        ) return@withContext emptyList()
+        if (!isSyncHttp(stream, url)) return@withContext emptyList()
         stream.client ?: defaultClient
     }
     try {
-        FrameReadBudget(only = url.takeIf { torrent }).use { budget ->
+        FrameReadBudget(only = url.takeIf { torrent }, limit = limit).use { budget ->
             val http = OkHttpDataSource.Factory(budget.attach(client)).setDefaultRequestProperties(stream.headers)
             val factory = DefaultMediaSourceFactory(http).setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
-            val item = MediaItem.Builder().setUri(stream.video.videoUrl).setMimeType(mime).build()
+            // FrameExtractor first prepares a frame at item position zero. Start the item here,
+            // not at the beginning of the episode (an unrelated HLS segment or torrent piece).
+            val clip = FrameClip(startMs)
+            val item = MediaItem.Builder().setUri(stream.video.videoUrl).setMimeType(mime)
+                .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionMs(clip.originMs)
+                    .setEndPositionMs(startMs + SYNC_FRAME_WINDOW_MS)
+                    .build())
+                .build()
             val scale = Presentation.createForWidthAndHeight(SIDE, SIDE, Presentation.LAYOUT_STRETCH_TO_FIT)
             FrameExtractor.Builder(context.applicationContext, item)
                 .setMediaSourceFactory(factory)
@@ -105,8 +124,9 @@ internal suspend fun captureSyncFrames(
                 .setSeekParameters(SeekParameters.EXACT)
                 .build().use { extractor ->
                     collectSyncFrames(startMs) { position ->
-                        val frame = extractor.getFrame(position).awaitFrame()
-                        frame.bitmap.luma()?.let { VideoFrame(frame.presentationTimeMs, it) }
+                        val frame = extractor.getFrame(position - clip.originMs).awaitFrame()
+                        val time = clip.absoluteTime(frame.presentationTimeMs) ?: return@collectSyncFrames null
+                        frame.bitmap.luma()?.let { VideoFrame(time, it) }
                     }
                 }
         }
@@ -117,10 +137,30 @@ internal suspend fun captureSyncFrames(
     }
 }
 
+/**
+ * Seeks are item-relative, but effects can see the period clock. Establish the coordinate system
+ * once from the first PTS. Keep the two candidates disjoint and never retime a repeated frame.
+ */
+internal class FrameClip(startMs: Long) {
+    val originMs = if (startMs > SYNC_FRAME_WINDOW_MS + STEP_MS) startMs else 0L
+    private var offset: Long? = null
+
+    fun absoluteTime(ptsMs: Long): Long? {
+        if (ptsMs < 0L || ptsMs > Long.MAX_VALUE - originMs) return null
+        val shift = offset ?: when {
+            originMs == 0L || ptsMs in originMs - STEP_MS..originMs + STEP_MS -> 0L
+            ptsMs <= STEP_MS -> originMs
+            else -> return null
+        }.also { offset = it }
+        return ptsMs + shift
+    }
+}
+
 /** Real PTS only: a deduplicated seek or a non-seekable source cannot manufacture a sequence. */
 internal suspend fun collectSyncFrames(startMs: Long, decode: suspend (Long) -> VideoFrame?): List<VideoFrame> {
     if (startMs < 0 || startMs > Long.MAX_VALUE - SYNC_FRAME_WINDOW_MS) return emptyList()
     val frames = mutableListOf<VideoFrame>()
+    var badSeeks = 0
     try {
         withTimeoutOrNull(FRAME_TIMEOUT_MS) {
             for (offset in 0L until SYNC_FRAME_WINDOW_MS step STEP_MS) {
@@ -129,7 +169,12 @@ internal suspend fun collectSyncFrames(startMs: Long, decode: suspend (Long) -> 
                 val frame = decode(target) ?: break
                 if (frame.timeMs >= 0 && frame.timeMs in target - STEP_MS..target + STEP_MS &&
                     frame.timeMs > (frames.lastOrNull()?.timeMs ?: -1L)
-                ) frames += frame
+                ) {
+                    frames += frame
+                    badSeeks = 0
+                } else if (++badSeeks >= 4 && frames.size < 2) {
+                    break // This source keeps returning the first frame despite precise seeks.
+                }
             }
         }
     } catch (e: CancellationException) {
@@ -165,18 +210,48 @@ private fun Bitmap.luma(): ByteArray? {
     }
 }
 
-/** One budget for all requests (including server-side range fallbacks) of one extraction. */
+/** One alignment attempt only. Never hold media, URLs, credentials or clients between attempts. */
+internal class SyncReadLimit(private var bytes: Long = 48L * 1024 * 1024) {
+    private var requests = 160
+    val exhausted get() = synchronized(this) { bytes <= 0 || requests <= 0 }
+
+    @Synchronized
+    fun open() {
+        if (bytes <= 0 || requests <= 0) throw IOException("Sync request limit")
+        requests--
+    }
+
+    @Synchronized
+    fun reserve(count: Long): Long {
+        if (bytes <= 0) throw IOException("Sync read limit")
+        return minOf(bytes, count).also { bytes -= it }
+    }
+
+    @Synchronized
+    fun refund(count: Long) { bytes += count }
+}
+
+/** One bounded HTTP capture, with limits also shared across both streams and all windows. */
 internal class FrameReadBudget(
     private var remaining: Long = 8L * 1024 * 1024,
     private val only: HttpUrl? = null,
+    private val limit: SyncReadLimit = SyncReadLimit(),
+    private val timeoutMs: Long = FRAME_TIMEOUT_MS,
 ) : Interceptor, AutoCloseable {
     private val calls = mutableListOf<Call>()
     private var closed = false
 
+    companion object {
+        fun forAudio(url: String, limit: SyncReadLimit): FrameReadBudget {
+            val parsed = requireNotNull(url.toHttpUrlOrNull())
+            return FrameReadBudget(12L * 1024 * 1024, parsed.takeIf { TorrServerClient.isStream(it) }, limit, 4_000L)
+        }
+    }
+
     fun attach(client: OkHttpClient): OkHttpClient = client.newBuilder().apply {
         if (only != null) followRedirects(false).followSslRedirects(false)
-        if (client.callTimeoutMillis == 0 || client.callTimeoutMillis > FRAME_TIMEOUT_MS) {
-            callTimeout(FRAME_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (client.callTimeoutMillis == 0 || client.callTimeoutMillis > timeoutMs) {
+            callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         }
     }.addInterceptor(this).build()
 
@@ -184,28 +259,41 @@ internal class FrameReadBudget(
         val request = chain.request()
         synchronized(this) {
             if (closed || remaining <= 0 || calls.size >= 48 || (only != null && request.url != only)) {
-                throw IOException("Frame read unavailable")
+                throw IOException("Sync read unavailable")
             }
+            limit.open()
             calls += chain.call()
         }
         val response = chain.proceed(request)
         val offset = request.header("Range")?.substringAfter("bytes=")?.substringBefore('-')?.toLongOrNull() ?: 0L
-        if (offset > 0L && response.code == 200) {
-            response.close()
-            throw IOException("Frame seek unavailable")
+        if (response.isSuccessful && (offset > 0L || response.code == 206)) {
+            val first = response.header("Content-Range")?.substringAfter("bytes ", "")?.substringBefore('-')?.toLongOrNull()
+            if (response.code != 206 || first != offset) {
+                response.close()
+                throw IOException("Sync seek unavailable")
+            }
         }
         val body = response.body
         val source = object : ForwardingSource(body.source()) {
+            private var received = 0L
             override fun read(sink: Buffer, byteCount: Long): Long {
+                if (byteCount == 0L) return 0L
+                if (body.contentLength() == received) return -1L
                 val reserved = synchronized(this@FrameReadBudget) {
-                    if (closed || remaining <= 0) throw IOException("Frame read limit")
-                    minOf(remaining, byteCount).also { remaining -= it }
+                    if (closed || remaining <= 0) throw IOException("Sync read limit")
+                    limit.reserve(minOf(remaining, byteCount)).also { remaining -= it }
                 }
                 var used = 0L
                 try {
-                    return super.read(sink, reserved).also { used = it.coerceAtLeast(0) }
+                    return super.read(sink, reserved).also {
+                        used = it.coerceAtLeast(0)
+                        received += used
+                    }
                 } finally {
-                    synchronized(this@FrameReadBudget) { remaining += reserved - used }
+                    synchronized(this@FrameReadBudget) {
+                        remaining += reserved - used
+                        limit.refund(reserved - used)
+                    }
                 }
             }
         }.buffer()

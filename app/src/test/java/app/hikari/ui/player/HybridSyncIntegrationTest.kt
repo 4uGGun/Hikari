@@ -1,5 +1,7 @@
 package app.hikari.ui.player
 
+import eu.kanade.tachiyomi.animesource.model.ChapterType
+import eu.kanade.tachiyomi.animesource.model.TimeStamp
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -225,5 +227,52 @@ class HybridSyncIntegrationTest {
     @Test fun totalTimeoutLeavesTheCurrentOffsetUntouched() = runTest {
         val result = alignHybrid(scenes, samples = { _, _ -> awaitCancellation() }, budgetMs = 40)
         assertEquals(IncluderHybridSync.Insufficient, result.decision)
+    }
+
+    @Test fun matchingThemeSongsDoNotValidateAnUnrelatedEpisodeWithOrWithoutChapterMarks() = runBlocking {
+        val op = TimeStamp(18.0, 108.0, "Opening", ChapterType.Opening)
+        val ed = TimeStamp(1350.0, 1440.0, "Ending", ChapterType.Ending)
+        for ((marks, verified) in listOf(
+            listOf(op, ed) to listOf(op), listOf(op, ed) to emptyList(), emptyList<TimeStamp>() to emptyList(),
+        )) {
+            // In 1.22.11 both the fallback 48s/1375s and the annotated OP/ED landed on common songs.
+            val windows = IncluderSync.syncScenes(380_000, 1_440_000, marks, verified)
+            val read = mutableSetOf<Long>()
+            val result = alignHybrid(windows, samples = { start, dub ->
+                if (!dub) read += start
+                val center = start + IncluderSync.WINDOW_MS / 2
+                val theme = center in 18_000L..108_000L || center in 1_350_000L..1_440_000L
+                val seed = (start / 1_000).toInt() + 157 + if (dub && !theme) 900 else 0
+                dubbed(score(seed), if (dub) 900 else 0, if (dub) 81 else 44)
+            })
+            assertTrue("No story sampled: $read", read.any { it in 108_000L..1_330_000L })
+            assertTrue("Shared credits with $marks and $verified: $result", result.decision !is IncluderHybridSync.Offset)
+        }
+    }
+
+    @Test fun twoIndependentFiveSecondPartialReadsCanStillProveBothSigns() = runBlocking {
+        for (lag in listOf(-1_200, 1_400)) {
+            val result = alignHybrid(scenes.take(2), samples = { start, dub ->
+                val effects = score((start / 100_000L).toInt() + 157, 5)
+                dubbed(effects, if (dub) lag else 0, if (dub) 81 else 44)
+            })
+            assertNear("Clipped input: $result", lag, (result.decision as? IncluderHybridSync.Offset)?.offsetMs)
+        }
+    }
+
+    @Test fun conflictingTransientPeaksInLoudDialogueDoNotVetoTwoReliableLandmarkMatches() = runBlocking {
+        // A foreground syllable masks the first transient alignment but not the common background.
+        for ((lag, gain) in listOf(-1_200 to 2f, 1_400 to 2.5f)) {
+            val result = alignHybrid(scenes.take(2), samples = { start, dub ->
+                val first = start == scenes.first().startMs
+                val effects = score(if (first) 100 else 283, 9)
+                val raw = dubbed(effects, if (dub) lag else 0, if (dub) 81 else 44)
+                if (first) {
+                    val actor = dubbed(FloatArray(raw.size), 0, if (dub) 11 else 9)
+                    FloatArray(raw.size) { i -> raw[i] * 0.6f + actor[i] * gain }
+                } else raw
+            })
+            assertNear("Loud dialogue: $result", lag, (result.decision as? IncluderHybridSync.Offset)?.offsetMs)
+        }
     }
 }

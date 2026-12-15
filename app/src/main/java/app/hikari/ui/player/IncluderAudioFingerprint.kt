@@ -17,10 +17,10 @@ internal object IncluderAudioFingerprint {
     private const val STEP_MS = 10L
     private const val MIN_FRAMES = 300
     private const val MAX_FRAMES = 3000 // Bound memory independently of the caller.
-    private const val FAN_OUT = 16
+    private const val FAN_OUT = 24
     private const val TIME_BITS = 12
     private const val TIME_MASK = (1 shl TIME_BITS) - 1
-    private val edges = intArrayOf(6, 18, 36, 67, 111, 169, 218)
+    private val edges = intArrayOf(6, 15, 27, 38, 51, 67, 85, 104, 127, 150, 181, 218)
     private val window = DoubleArray(FFT) { 0.5 - 0.5 * cos(2 * PI * it / FFT) }
     private val reverse = IntArray(FFT) { Integer.reverse(it) ushr 23 }
     private val cosine = DoubleArray(FFT / 2) { cos(2 * PI * it / FFT) }
@@ -108,6 +108,12 @@ internal object IncluderAudioFingerprint {
         val span = anchors.indexOfLast { it } - anchors.indexOfFirst { it }
         val coverage = blocks.count { it }.toDouble() / blocks.size
         if (count < 8 || coverage < 0.5 || span < (end - start) / 2) return null
+        // A shared jingle plus a stray hash elsewhere is not evidence spanning the scene.
+        // Require independent timing anchors on both sides, not just the two most distant hits.
+        val third = (end - start) / 3
+        val quorum = maxOf(2, count / 12)
+        if ((start until start + third).count { anchors[it] } < quorum ||
+            (end - third until end).count { anchors[it] } < quorum) return null
         val density = (count * 25.0 / (end - start)).coerceAtMost(1.0)
         val confidence = 0.40 * margin + 0.35 * coverage + 0.25 * density
         if (confidence < 0.60) return null
@@ -140,9 +146,14 @@ internal object IncluderAudioFingerprint {
                 repeats[lag]++
             }
         }
+        fun recurring(lag: Int, fraction: Double, minimum: Int): Boolean {
+            val overlap = peaks.size * (frames - lag).toDouble() / frames
+            return support(repeats, lag) >= maxOf(minimum.toDouble(), overlap * fraction)
+        }
         for (i in 8..frames / 2) {
-            val overlap = peaks.size * (frames - i).toDouble() / frames
-            if (support(repeats, i) >= maxOf(8.0, overlap * 0.60)) return true
+            if (recurring(i, 0.60, 8)) return true
+            // Speech can hide a loop's repetitions. Require a second multiple before vetoing it.
+            if (i >= 20 && i * 2 <= frames / 2 && recurring(i, 0.15, 12) && recurring(i * 2, 0.15, 12)) return true
         }
         return false
     }
@@ -153,24 +164,30 @@ internal object IncluderAudioFingerprint {
         val bins = IntArray(power.size)
         val x = DoubleArray(FFT)
         val y = DoubleArray(FFT)
-        for (f in 0..(frames * HOP - FFT) / HOP) {
-            spectrum(pcm, f * HOP, x, y)
-            // A loud voice in one band should not bury quieter effects in another.
-            for (k in 1..edges.last()) x[k] = x[k] * x[k] + y[k] * y[k]
+        // Narrow bands separate the dub's harmonics from quieter backing music. Keep only
+        // peaks with five times the mean power of their band, not the broad noise floor.
+        fun takePeaks(f: Int, spectrum: DoubleArray) {
             for (band in 0 until bands) {
                 val from = edges[band]
                 val to = edges[band + 1]
                 var bin = from
                 var sum = 0.0
                 for (k in from until to) {
-                    if (x[k] > x[bin]) bin = k
-                    sum += x[k]
+                    if (spectrum[k] > spectrum[bin]) bin = k
+                    sum += spectrum[k]
                 }
-                val p = x[bin]
-                if (!p.isFinite() || p < 1e-4 || p <= x[bin - 1] || p <= x[bin + 1] || p * (to - from) < 2.5 * sum) continue
+                val p = spectrum[bin]
+                if (!p.isFinite() || p < 1e-4 || p * (to - from) < 5.0 * sum ||
+                    p <= spectrum[bin - 1] || p <= spectrum[bin + 1]) continue
                 power[f * bands + band] = p
                 bins[f * bands + band] = bin
             }
+        }
+        val last = (frames * HOP - FFT) / HOP
+        for (f in 0..last step 2) {
+            spectra(pcm, f * HOP, minOf(f + 1, last) * HOP, x, y)
+            takePeaks(f, x)
+            if (f < last) takePeaks(f + 1, y)
         }
         val peaks = ArrayList<Peak>()
         for (f in 3 until frames - 6) for (band in 0 until bands) {
@@ -202,10 +219,12 @@ internal object IncluderAudioFingerprint {
         return hashes.copyOf(size).apply { sort() }
     }
 
-    /** Radix-2 FFT. The tables are immutable; the two scratch arrays are local to the excerpt. */
-    private fun spectrum(pcm: FloatArray, start: Int, x: DoubleArray, y: DoubleArray) {
-        for (i in 0 until FFT) x[reverse[i]] = pcm[start + i] * window[i]
-        y.fill(0.0)
+    /** Two real Hann windows share a single complex FFT. Mirror bins separate the spectra. */
+    private fun spectra(pcm: FloatArray, first: Int, second: Int, x: DoubleArray, y: DoubleArray) {
+        for (i in 0 until FFT) {
+            x[reverse[i]] = pcm[first + i] * window[i]
+            y[reverse[i]] = pcm[second + i] * window[i]
+        }
         var half = 1
         while (half < FFT) {
             val stride = FFT / (2 * half)
@@ -224,6 +243,15 @@ internal object IncluderAudioFingerprint {
                 }
             }
             half *= 2
+        }
+        // Only positive frequencies below Nyquist are needed, so mirror bins stay untouched.
+        for (k in 1..edges.last()) {
+            val reA = x[k] + x[FFT - k]
+            val imA = y[k] - y[FFT - k]
+            val reB = y[k] + y[FFT - k]
+            val imB = x[FFT - k] - x[k]
+            x[k] = (reA * reA + imA * imA) * 0.25
+            y[k] = (reB * reB + imB * imB) * 0.25
         }
     }
 }

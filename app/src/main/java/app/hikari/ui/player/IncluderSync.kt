@@ -20,7 +20,12 @@ internal object IncluderSync {
     private const val AGREEMENT_MS = 30L
     private const val PARTS = 3
 
-    data class Scene(val label: String, val startMs: Long, val aniSkipOpening: Boolean = false)
+    data class Scene(
+        val label: String,
+        val startMs: Long,
+        val aniSkipOpening: Boolean = false,
+        val isOpening: Boolean = aniSkipOpening,
+    )
     data class Match(val scene: Scene, val offsetMs: Long)
 
     fun scenes(

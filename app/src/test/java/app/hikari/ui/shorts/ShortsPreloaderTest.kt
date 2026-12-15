@@ -92,6 +92,26 @@ class ShortsPreloaderTest {
         assertTrue("nonzero = " + samples.count { it == 0.5f }, samples.count { it == 0.5f } > 30_000)
     }
 
+    @Test fun syncDecoderPreservesEpisodeClockAndRejectsMismatchedClipOrigins() {
+        val data = wav.copyOf()
+        for (i in 8 * 8_000 until 10 * 8_000) data[44 + i * 2 + 1] = 64
+        fun read(declaredStart: Long): FloatArray {
+            val media = ProgressiveMediaSource.Factory { ByteArrayDataSource(data) }
+                .createMediaSource(MediaItem.fromUri("memory://sync/episode.wav"))
+            val clip = ClippingMediaSource.Builder(media).setStartPositionMs(4_000).setEndPositionMs(18_000).build()
+            val audio = CoroutineScope(Dispatchers.Main.immediate).async {
+                captionAudio(context, clip, declaredStart, 14_000, syncProbe = true)
+            }
+            waitFor { audio.isCompleted }
+            return runBlocking { audio.await() }
+        }
+        val samples = read(4_000)
+        assertTrue("size = " + samples.size, samples.size in 223_000..224_000)
+        val onset = samples.indexOfFirst { it == 0.5f }
+        assertTrue("onset = $onset", onset in 63_968..64_032)
+        assertTrue(read(3_999).isEmpty())
+    }
+
     @Test fun fullCaptionWindowDoesNotWaitForRealtimePlayback() {
         val clip = ClippingMediaSource(stream(1), 4_000_000L, 16_000_000L)
         val audio = CoroutineScope(Dispatchers.Main.immediate).async { captionAudio(context, clip, 4000, 12000) }

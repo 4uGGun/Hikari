@@ -1,7 +1,10 @@
 package app.hikari.ui.player
 
+import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,6 +27,17 @@ class HybridFrameEligibilityTest {
         assertTrue(pair(stream(2, "other.mp4#track-1", "video/mp4")).canMeasureFrames(null))
         assertFalse(hls.canMeasureFrames("https://audio.example/dub.mka"))
         assertFalse(hls.copy(selectAudioUrl = "https://audio.example/dub.mka").canMeasureFrames(null))
+    }
+
+    @Test fun onlyTheSidecarOfThisSelectionCanBeMeasured() {
+        val url = "http://127.0.0.1:8090/stream/ru.mka?link=" + "a".repeat(40) + "&index=2&play"
+        val current = picture.copy(video = picture.video.copy(audioTracks = listOf(Track(url, "RU"))))
+        assertEquals(picture.video.videoUrl, current.syncAudioInput(null)?.videoUrl)
+        assertEquals(url, current.syncAudioInput(url)?.videoUrl)
+        assertNull(current.syncAudioInput(url.replace("index=2", "index=3")))
+        assertNull(current.syncAudioInput(url.replace("8090", "8091")))
+        assertNull(picture.syncAudioInput(url))
+        assertFalse(pair(current).canMeasureFrames(url))
     }
 
     @Test fun signedAudioFilesAndExtensionlessAudioNeverRequestPictures() {

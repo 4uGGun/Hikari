@@ -21,6 +21,10 @@ internal data class VisualMatch(
 /** Compare short samples, never whole episodes. The sampling interval is not audio-level precision. */
 internal object IncluderVisualFingerprint {
     private const val SIZE = 32
+    // Mask logos and subtitles on the 32×32 grid. The retained rows keep their DCT
+    // coordinates: stretching them back to full height amplifies small differences in crop.
+    private const val TOP = 5
+    private const val HEIGHT = 20
     private const val BAND = 8
     private const val MIN_MATCHES = 4
     private const val MAX_FRAMES = 192
@@ -45,10 +49,12 @@ internal object IncluderVisualFingerprint {
         val h = frame.height
         if (w !in BAND..8192 || h !in BAND..8192 || frame.luma.size != w * h) return null
         fun sample(x: Int, y: Int) = (frame.luma[y * w + x].toInt() and 255).toDouble()
-        if (w == SIZE && h == SIZE) return DoubleArray(SIZE * SIZE) { (frame.luma[it].toInt() and 255).toDouble() }
-        return DoubleArray(SIZE * SIZE) { i ->
-            val x = (((i % SIZE) + 0.5) * w / SIZE - 0.5).coerceIn(0.0, w - 1.0)
-            val y = (((i / SIZE) + 0.5) * h / SIZE - 0.5).coerceIn(0.0, h - 1.0)
+        if (w == SIZE && h == SIZE) return DoubleArray(SIZE * HEIGHT) {
+            sample(it % SIZE, TOP + it / SIZE)
+        }
+        return DoubleArray(SIZE * HEIGHT) { i ->
+            val x = ((i % SIZE + 0.5) * w / SIZE - 0.5).coerceIn(0.0, w - 1.0)
+            val y = ((TOP + i / SIZE + 0.5) * h / SIZE - 0.5).coerceIn(0.0, h - 1.0)
             val x0 = x.toInt()
             val y0 = y.toInt()
             val x1 = minOf(x0 + 1, w - 1)
@@ -72,8 +78,8 @@ internal object IncluderVisualFingerprint {
             energy += pixels[i] * pixels[i]
         }
         if (energy < 25.0 * pixels.size) return null // Blank frames and near-black noise.
-        val rows = DoubleArray(SIZE * BAND)
-        for (y in 0 until SIZE) for (u in 0 until BAND) {
+        val rows = DoubleArray(HEIGHT * BAND)
+        for (y in 0 until HEIGHT) for (u in 0 until BAND) {
             var sum = 0.0
             for (x in 0 until SIZE) sum += pixels[y * SIZE + x] * basis[u][x]
             rows[y * BAND + u] = sum
@@ -82,11 +88,11 @@ internal object IncluderVisualFingerprint {
             val u = (i + 1) % BAND
             val v = (i + 1) / BAND
             var sum = 0.0
-            for (y in 0 until SIZE) sum += rows[y * BAND + u] * basis[v][y]
+            for (y in 0 until HEIGHT) sum += rows[y * BAND + u] * basis[v][y + TOP]
             sum
         }
         val threshold = ac.sortedArray()[ac.size / 2]
-        val noise = maxOf(1e-6, ac.maxOf { abs(it) } * 0.015)
+        val noise = maxOf(1e-6, ac.maxOf { abs(it) } * 0.03)
         var bits = 0L
         var reliable = 0L
         for (i in ac.indices) {
@@ -97,7 +103,10 @@ internal object IncluderVisualFingerprint {
         return Print(frame.timeMs, bits, reliable)
     }
 
-    private data class Sequence(val prints: List<Print>, val step: Long)
+    private data class Sequence(val prints: List<Print>, val step: Long, val start: Long, val end: Long) {
+        fun overlapping(other: Sequence, lag: Long, slack: Long): Int =
+            prints.count { it.time + lag in (other.start - slack)..(other.end + slack) }
+    }
 
     private fun sequence(frames: List<VideoFrame>): Sequence? {
         if (frames.size !in MIN_MATCHES..MAX_FRAMES) return null
@@ -112,10 +121,10 @@ internal object IncluderVisualFingerprint {
         for (frame in ordered) {
             val next = fingerprint(frame) ?: continue
             // A held drawing counts once, regardless of frame rate. Keep its onset, not a random duplicate.
-            if (distinct.isEmpty() || distinct.last().distance(next) > 0.10) distinct += next
+            if (distinct.isEmpty() || distinct.last().distance(next) > 0.18) distinct += next
         }
         if (distinct.size < MIN_MATCHES) return null
-        return Sequence(distinct, step)
+        return Sequence(distinct, step, ordered.first().timeMs, ordered.last().timeMs)
     }
 
     private class Nearest {
@@ -134,7 +143,7 @@ internal object IncluderVisualFingerprint {
         fun unique() = best <= 0.18 && second - best >= 0.035
     }
 
-    private data class Vote(val lag: Long, val distance: Double, val onset: Boolean)
+    private data class Vote(val time: Long, val lag: Long, val distance: Double, val onset: Boolean)
 
     /** Reciprocal neighbours enforce one-to-one votes. A loop with multiple equal offsets is not evidence. */
     private fun votes(a: List<Print>, b: List<Print>, limit: Long): List<Vote> {
@@ -151,7 +160,7 @@ internal object IncluderVisualFingerprint {
             val j = nearest.index
             if (right[j].index != i || !right[j].unique()) return@mapNotNull null
             val lag = b[j].time - a[i].time
-            if (abs(lag) <= limit) Vote(lag, nearest.best, i > 0 && j > 0) else null
+            if (abs(lag) <= limit) Vote(a[i].time, lag, nearest.best, i > 0 && j > 0) else null
         }.sortedBy { it.lag }
     }
 
@@ -175,10 +184,19 @@ internal object IncluderVisualFingerprint {
         val all = votes(a.prints, b.prints, maxLagMs)
         val best = peak(all, width)
         if (best.size < MIN_MATCHES) return null
-        val coverage = best.size.toDouble() / minOf(a.prints.size, b.prints.size)
-        if (coverage < 0.30) return null
         val mid = best.size / 2
         val offset = (best[mid].lag + best[(best.size - 1) / 2].lag) / 2
+        // With a large lag, only the intersecting part could possibly agree. Never
+        // count non-overlapping frames as misses; four independent cuts are still required.
+        val start = maxOf(a.start, b.start - offset)
+        val end = minOf(a.end, b.end - offset)
+        val third = (end - start + 2 * step) / 3
+        // Shared bumpers or one side of an edit are not sufficient. Require support
+        // near both ends of the overlap, allowing for sampling jitter.
+        if (best.none { it.time <= start + third } || best.none { it.time >= end - third }) return null
+        val overlap = minOf(a.overlapping(b, offset, step), b.overlapping(a, -offset, step))
+        val coverage = best.size.toDouble() / maxOf(best.size, overlap)
+        if (coverage < 0.30) return null
         val others = all.filter { it.lag < best.first().lag || it.lag > best.last().lag }
         // A short second segment may only contribute one or two precise cuts. A leading
         // picture can be clipped by the capture boundary, so only compare actual onsets.

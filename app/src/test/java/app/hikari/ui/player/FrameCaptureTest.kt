@@ -117,11 +117,92 @@ class FrameCaptureTest {
             delay(1_100)
             VideoFrame(at, ByteArray(32 * 32))
         }
-        assertEquals(3, partial.size)
+        assertEquals(2, partial.size)
         val cancelled = withTimeoutOrNull(50L) {
             collectSyncFrames(10_000L) { awaitCancellation() }
             true
         }
         assertNull(cancelled)
+    }
+
+    @Test
+    fun frameAndPcmShareOneBudgetWithoutKeepingPreviousRequestsOrCancellingPlayback() {
+        val limit = SyncReadLimit(8)
+        val audio = FrameReadBudget.forAudio(request.url.toString(), limit)
+        val playback = OkHttpClient()
+        val client = audio.fake(playback)
+        assertEquals(4_000, client.callTimeoutMillis)
+        client.newCall(request).execute().use { assertEquals("abcd", it.body.string()) }
+        audio.close()
+        assertFalse(limit.exhausted)
+        FrameReadBudget(limit = limit).use { frames ->
+            val video = frames.fake(playback)
+            assertEquals(2_400, video.callTimeoutMillis)
+            video.newCall(request).execute().use { assertEquals("abcd", it.body.string()) }
+            assertTrue(limit.exhausted)
+            assertThrows(IOException::class.java) { video.newCall(request).execute().close() }
+        }
+        assertEquals(0, playback.callTimeoutMillis)
+        FrameReadBudget().use { fresh ->
+            fresh.fake(playback).newCall(request).execute().use { assertEquals("abcd", it.body.string()) }
+        }
+    }
+
+    @Test
+    fun progressiveSeeksAcceptOnlyTheRequestedByteRange() {
+        val seek = request.newBuilder().header("Range", "bytes=9000000-").build()
+        fun response(first: Long): String = FrameReadBudget.forAudio(request.url.toString(), SyncReadLimit()).use { budget ->
+            val client = budget.attach(OkHttpClient()).newBuilder().addInterceptor { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(206).message("Partial Content").header("Content-Range", "bytes $first-${first + 3}/9900000")
+                    .body("abcd".toResponseBody()).build()
+            }.build()
+            client.newCall(seek).execute().use { it.body.string() }
+        }
+        assertEquals("abcd", response(9_000_000))
+        assertThrows(IOException::class.java) { response(0L) }
+    }
+
+    @Test
+    fun syncCanUseOnlyAnActiveTorrentHostAndPinsTheSelectedFileForTheWholeProbe() {
+        val base = "https://torr.example"
+        val hash = "a".repeat(40)
+        val url = "$base/stream/release.mkv?link=$hash&index=1&play".toHttpUrl()
+        val choice = IncluderChoice(
+            20L, "Test", "", "", "", "", 720, Video(videoUrl = "magnet:?xt=urn:btih:$hash"), original = true,
+        )
+        val stream = IncluderStream(choice, Video(videoUrl = url.toString()), emptyMap(), null, null)
+        assertTrue(isSyncTorrent(stream, url, base, local = false))
+        assertFalse(isSyncTorrent(stream, url, base))
+        assertFalse(isSyncTorrent(stream, url, "https://other.invalid", local = false))
+        assertFalse(isSyncHttp(stream, url))
+        assertFalse(isSyncHttp(stream, "http://127.0.0.1:8080/stream".toHttpUrl()))
+        FrameReadBudget.forAudio(url.toString(), SyncReadLimit()).use { budget ->
+            val client = budget.fake()
+            assertFalse(client.followRedirects)
+            val another = url.newBuilder().setQueryParameter("index", "2").build()
+            assertThrows(IOException::class.java) { client.newCall(request.newBuilder().url(another).build()).execute().close() }
+        }
+    }
+
+    @Test
+    fun clippingUsesOneClockAndNeverTurnsRepeatedFramesIntoNewSamples() = runTest {
+        val absolute = FrameClip(70_000)
+        assertEquals(70_000L, absolute.originMs)
+        assertEquals(70_016L, absolute.absoluteTime(70_016))
+        assertEquals(70_112L, absolute.absoluteTime(70_112))
+        val relative = FrameClip(70_000)
+        assertEquals(70_016L, relative.absoluteTime(16))
+        assertEquals(70_112L, relative.absoluteTime(112))
+        assertNull(FrameClip(70_000).absoluteTime(21_000))
+        assertNull(FrameClip(70_000).absoluteTime(Long.MAX_VALUE))
+        assertEquals(0L, FrameClip(150).originMs)
+        var calls = 0
+        val frames = collectSyncFrames(70_000) {
+            calls++
+            VideoFrame(relative.absoluteTime(16)!!, ByteArray(32 * 32))
+        }
+        assertEquals(listOf(70_016L), frames.map { it.timeMs })
+        assertEquals(5, calls)
     }
 }

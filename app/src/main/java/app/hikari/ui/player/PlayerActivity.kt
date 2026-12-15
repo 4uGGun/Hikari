@@ -6,6 +6,7 @@ package app.hikari.ui.player
 
 import app.hikari.player.QualityPick
 import app.hikari.data.SettingsRepository
+import android.app.ActivityManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -85,12 +86,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import app.hikari.ui.shorts.captionAudio
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 class PlayerActivity : ComponentActivity() {
     private val vm: PlayerViewModel by viewModels {
@@ -581,7 +584,7 @@ class PlayerActivity : ComponentActivity() {
     private suspend fun measureAlignment(request: Playback) {
         val started = SystemClock.elapsedRealtime()
         val length = player.duration
-        val opening = vm.syncOpening(request, length)
+        val opening = PlayerSyncSchedule.opening { vm.syncOpening(request, length) }
         val pb = vm.state.value.playback?.takeIf { it.token == request.token && it.episodeId == request.episodeId } ?: return
         val mix = pb.mix ?: return
         val sound = separate?.audio ?: player
@@ -589,6 +592,7 @@ class PlayerActivity : ComponentActivity() {
         val external = selected?.externalAudio?.url ?: pb.selectAudioUrl?.takeIf { mix.audio.choice.original && selected == null }
 
         fun wanted(): Boolean {
+            if (player.playbackState == Player.STATE_ENDED) return false
             val now = vm.state.value.playback ?: return false
             return current?.token == pb.token && now.token == pb.token && now.episodeId == pb.episodeId &&
                 now.mix?.picture?.video === mix.picture.video && now.mix?.audio?.video === mix.audio.video &&
@@ -596,36 +600,75 @@ class PlayerActivity : ComponentActivity() {
         }
 
         if (!wanted()) return
-        val scenes = IncluderSync.scenes(player.currentPosition, length, mix.picture.video.timestamps, aniSkip = opening)
-        val duration = IncluderSync.WINDOW_MS
+        val scenes = IncluderSync.syncScenes(player.currentPosition, length, mix.picture.video.timestamps, opening)
+        val schedule = PlayerSyncSchedule(
+            length, lowRam = getSystemService(ActivityManager::class.java)?.isLowRamDevice != false,
+            processors = Runtime.getRuntime().availableProcessors(),
+            torrent = listOf(mix.picture, mix.audio).any {
+                it.torrentHash != null || it.choice.torrent || TorrServerClient.streamTarget(it.video.videoUrl) != null
+            },
+            ready = player.playbackState == Player.STATE_READY && sound.playbackState == Player.STATE_READY,
+        )
+        val limit = SyncReadLimit()
+        fun buffering() = player.playWhenReady &&
+            (player.playbackState == Player.STATE_BUFFERING || sound.playbackState == Player.STATE_BUFFERING)
+        // The separate audio player may confirm an extensionless HLS URL after the picture is ready.
+        // Re-read that exact playback's MIME; a selected track often reports TS/MP4 instead of HLS.
+        fun probeStream(dub: Boolean): IncluderStream {
+            val confirmed = vm.state.value.playback?.takeIf { it.token == pb.token }?.mix ?: mix
+            return if (dub) confirmed.audio else confirmed.picture
+        }
         fun asHls(dub: Boolean) = if (dub) selected?.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
 
         suspend fun samples(start: Long, dub: Boolean): FloatArray {
-            val stream = if (dub) mix.audio else mix.picture
-            val file = if (dub && external != null) stream.video.copy(videoUrl = external) else stream.video
+            if (limit.exhausted || !schedule.canRead(::wanted, ::buffering)) return FloatArray(0)
+            val stream = probeStream(dub)
+            val file = if (dub) stream.syncAudioInput(external) ?: return FloatArray(0) else stream.video
             val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
-            val hls = mime == null && file === stream.video && asHls(dub)
-            val source = mediaSource(file, stream.headers, stream.client, mime, hls, includeAudio = false, includeText = false)
-            val clip = ClippingMediaSource.Builder(source).setStartPositionMs(start).setEndPositionMs(start + duration).build()
-            return captionAudio(this@PlayerActivity, clip, start, duration,
-                preferred = selected?.takeIf { dub && external == null }, wanted = ::wanted)
+            val hls = mime == null && asHls(dub) && (file === stream.video || selected?.externalAudio?.url == file.videoUrl)
+            val from = schedule.audioStart(start)
+            suspend fun decode(client: okhttp3.OkHttpClient?): FloatArray {
+                val source = mediaSource(file, stream.headers, client, mime, hls, includeAudio = false, includeText = false)
+                val clip = ClippingMediaSource.Builder(source)
+                    .setStartPositionMs(from).setEndPositionMs(from + schedule.pcmMs).build()
+                return captionAudio(this@PlayerActivity, clip, from, schedule.pcmMs,
+                    preferred = selected?.takeIf { dub && external == null }, syncProbe = true, wanted = ::wanted)
+            }
+
+            val url = file.videoUrl.toHttpUrlOrNull()
+            if (url == null) {
+                val uri = Uri.parse(file.videoUrl)
+                val local = uri.scheme == "content" || uri.scheme == "file"
+                val media = mime?.startsWith("video/") == true || mime?.startsWith("audio/") == true ||
+                    uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() in syncAudioFiles
+                return if (local && media && stream.client == null) decode(null) else FloatArray(0)
+            }
+            val client = if (stream.choice.torrent || stream.torrentHash != null) {
+                val active = applicationContext.container.torrServer.status.value
+                if (!active.running || !isSyncTorrent(stream, url, active.base, active.local)) return FloatArray(0)
+                vm.torrentStreamClient
+            } else {
+                if (!isSyncHttp(stream, url)) return FloatArray(0)
+                stream.client ?: applicationContext.container.videoClient
+            }
+            return FrameReadBudget.forAudio(file.videoUrl, limit).use { decode(it.attach(client)) }
         }
 
         suspend fun frames(start: Long, dub: Boolean): List<VideoFrame> {
-            val stream = if (dub) mix.audio else mix.picture
-            // The shorter frame sample and the PCM sample refer to the same point on the picture's clock.
-            val centered = start + (duration - SYNC_FRAME_WINDOW_MS).coerceAtLeast(0L) / 2
+            if (limit.exhausted || !schedule.canRead(::wanted, ::buffering)) return emptyList()
+            val stream = probeStream(dub)
             val torrent = if (TorrServerClient.streamTarget(stream.video.videoUrl) != null) vm.torrentStreamClient else null
             return captureSyncFrames(
                 this@PlayerActivity, stream, applicationContext.container.videoClient,
-                stream.mime == null && asHls(dub), centered, torrentClient = torrent,
+                stream.mime == null && asHls(dub), schedule.frameStart(start), torrentClient = torrent, limit = limit,
             )
         }
 
         val result = alignHybrid(
             scenes, ::samples, frames = if (pb.canMeasureFrames(external)) ::frames else null,
             wanted = ::wanted, progress = { alignmentStatus = it },
-            budgetMs = 55_000L - (SystemClock.elapsedRealtime() - started),
+            budgetMs = PlayerSyncSchedule.BUDGET_MS - (SystemClock.elapsedRealtime() - started),
+            parallelism = schedule.parallelism,
         )
         currentCoroutineContext().ensureActive()
         if (!wanted() || player.playbackState == Player.STATE_ENDED) return
@@ -638,7 +681,9 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         val match = result.decision as? IncluderHybridSync.Offset
+        val elapsed = SystemClock.elapsedRealtime() - started
         if (match == null) {
+            Diag.i("Player", "Синхронизация за $elapsed мс · " + result.status)
             alignmentStatus = "Синхронизация не подтверждена: " + result.status + ". Сдвиг не изменён."
             if (!inPip && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 Toast.makeText(this@PlayerActivity, alignmentStatus, Toast.LENGTH_LONG).show()
@@ -648,7 +693,7 @@ class PlayerActivity : ComponentActivity() {
         val shift = if (kotlin.math.abs(match.offsetMs) < 60) 0L else match.offsetMs
         val value = if (shift == 0L) "Звук совпадает" else (if (shift > 0) "+" else "") + shift + " мс"
         alignmentStatus = result.status + " · " + value
-        Diag.i("Player", "Синхронизация · " + alignmentStatus)
+        Diag.i("Player", "Синхронизация за $elapsed мс · " + alignmentStatus)
         if (appliedOffsetMs == shift) return
         val position = player.currentPosition.coerceAtLeast(0)
         val play = player.playWhenReady
@@ -1117,13 +1162,55 @@ class PlayerActivity : ComponentActivity() {
     }
 }
 
+/** Plan extra reads around the same timestamp as the matcher, without touching the live transport. */
+internal class PlayerSyncSchedule(
+    durationMs: Long,
+    lowRam: Boolean,
+    processors: Int,
+    torrent: Boolean,
+    ready: Boolean,
+) {
+    // One random seek at a time on TorrServer; independent HTTP scenes can overlap on capable devices.
+    val parallelism = if (torrent || lowRam || processors <= 2 || !ready) 1 else 2
+    private val span = if (durationMs > 0) minOf(durationMs, IncluderSync.WINDOW_MS) else IncluderSync.WINDOW_MS
+    // Keep at least six seconds of overlap at ±8s. Don't trim short clips or unknown-length streams.
+    val pcmMs = if (durationMs >= IncluderSync.WINDOW_MS) minOf(14_000L, span) else span
+    fun audioStart(startMs: Long) = startMs + (span - pcmMs) / 2
+    fun frameStart(startMs: Long) = startMs + (span - SYNC_FRAME_WINDOW_MS).coerceAtLeast(0L) / 2
+
+    // A seek or slow network must not start more traffic while the foreground player is waiting.
+    // These waits count towards the same per-probe deadline as reading the media.
+    suspend fun canRead(wanted: () -> Boolean, buffering: () -> Boolean): Boolean {
+        while (wanted()) {
+            if (!buffering()) return true
+            delay(100)
+        }
+        return false
+    }
+
+    companion object {
+        const val BUDGET_MS = 25_000L
+        // Only wait on the existing lookup: timing out this join must not cancel AniSkip for the UI.
+        suspend fun <T> opening(read: suspend () -> List<T>): List<T> = withTimeoutOrNull(350L) { read() }.orEmpty()
+    }
+}
+
+/** Never measure an old selection, a guessed sidecar, or a track from another episode. */
+internal fun IncluderStream.syncAudioInput(external: String?): eu.kanade.tachiyomi.animesource.model.Video? {
+    if (external == null) return video
+    if (video.audioTracks.none { it.url == external }) return null
+    return video.copy(videoUrl = external)
+}
+
+private val syncAudioFiles = setOf("mka", "m4a", "flac", "aac", "mp3", "oga", "ogg", "opus", "wav")
+
 /** A separate audio file has its own timeline: the donor's video cannot prove its offset. */
 internal fun Playback.canMeasureFrames(selectedExternal: String?): Boolean {
     val pair = mix ?: return false
     if (pair.audio === pair.picture || selectedExternal != null || selectAudioUrl != null) return false
     if (pair.audio.mime?.startsWith("audio/", ignoreCase = true) == true) return false
     val path = pair.audio.video.videoUrl.substringBefore('?').substringBefore('#')
-    return path.substringAfterLast('.', "").lowercase() !in setOf("mka", "m4a", "flac", "aac", "mp3", "ogg", "opus", "wav")
+    return path.substringAfterLast('.', "").lowercase() !in syncAudioFiles
 }
 
 /** A merged failure is ambiguous: separate the two streams first. A shared stream needs no separation. */

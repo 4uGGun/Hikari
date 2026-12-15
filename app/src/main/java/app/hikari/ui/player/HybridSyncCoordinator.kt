@@ -1,13 +1,16 @@
 package app.hikari.ui.player
 
+import app.hikari.ui.player.IncluderHybridSync.Decision
 import app.hikari.ui.player.IncluderHybridSync.Modality
 import app.hikari.ui.player.IncluderHybridSync.Observation
+import app.hikari.ui.player.IncluderHybridSync.Pcm
 import app.hikari.ui.player.IncluderSync.Evidence
 import app.hikari.ui.player.IncluderSync.Scene
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -26,12 +29,13 @@ internal fun IncluderAudioFingerprint.Match.toObservation(sceneMs: Long) =
 internal fun VisualMatch.toObservation(sceneMs: Long) =
     Observation(Modality.VIDEO, sceneMs, offsetMs, confidence, coverage, margin, resolutionMs)
 
-private data class PcmMatch(val scene: Scene, val match: Evidence.Aligned)
+private val Scene.center get() = startMs + IncluderSync.WINDOW_MS / 2
+private val Scene.opening get() = aniSkipOpening || isOpening
 private data class AudioWindow(val fingerprint: Observation?, val pcm: Evidence?)
 
-/** The first window may be the opening. Never let a nearby second window replace a distant check. */
+/** Keep the planner’s story-first order. A nearby sample must not replace a distant check. */
 private fun windows(scenes: List<Scene>): List<Scene> {
-    val ordered = scenes.filter { it.startMs >= 0 }.sortedByDescending { it.aniSkipOpening }.distinctBy { it.startMs }
+    val ordered = scenes.filter { it.startMs in 0..Long.MAX_VALUE - IncluderSync.WINDOW_MS }.distinctBy { it.startMs }
     val distant = mutableListOf<Scene>()
     for (scene in ordered) {
         if (distant.none { abs(it.startMs - scene.startMs) < IncluderHybridSync.MIN_SCENE_GAP_MS }) distant += scene
@@ -53,13 +57,14 @@ private suspend fun <T> readWindow(timeoutMs: Long, read: suspend () -> T): T? =
 
 private fun unavailable(reason: String) = HybridResult(IncluderHybridSync.Insufficient, reason)
 
-private fun explain(decision: IncluderHybridSync.Decision, observations: List<Observation>): HybridResult {
+private fun explain(decision: Decision, observations: List<Observation>, hasPcm: Boolean): HybridResult {
     val status = when (decision) {
         IncluderHybridSync.Conflict -> "фрагменты не совпадают, возможен другой монтаж"
         is IncluderHybridSync.Drift -> "скорость видео и озвучки различается"
         IncluderHybridSync.Insufficient -> "нет надёжного совпадения"
         is IncluderHybridSync.Offset -> {
-            val signals = observations.filter(IncluderHybridSync::isStrong).map { it.modality }.toSet()
+            val signals = observations.filter(IncluderHybridSync::isStrong).map { it.modality }.toMutableSet()
+            if (hasPcm) signals += Modality.AUDIO
             when {
                 signals.size > 1 -> "Звук и кадры"
                 Modality.VIDEO in signals -> "По кадрам"
@@ -70,9 +75,54 @@ private fun explain(decision: IncluderHybridSync.Decision, observations: List<Ob
     return HybridResult(decision, status)
 }
 
+/** Results live on the caller's dispatcher; workers return immutable samples, never mutate this list. */
+private class Findings(targets: List<Scene>) {
+    private val openings = targets.filter { it.opening }.mapTo(mutableSetOf()) { it.center }
+    private val signals = mutableListOf<Observation>()
+    private val pcm = mutableListOf<Pcm>()
+    private val disputed = mutableSetOf<Long>()
+    val checked = mutableSetOf<Long>()
+
+    fun audio(scene: Scene, data: AudioWindow) {
+        checked += scene.center
+        data.fingerprint?.let { signals += it }
+        when (val peak = data.pcm) {
+            is Evidence.Aligned -> pcm += Pcm(scene.center, peak.offset, peak.strong)
+            Evidence.Conflict -> disputed += scene.center
+            null -> Unit
+        }
+    }
+
+    fun video(signal: Observation) { signals += signal }
+
+    fun hint(scene: Scene): Long =
+        signals.firstOrNull { it.sceneMs == scene.center && IncluderHybridSync.isStrong(it) }?.lagMs
+            ?: pcm.firstOrNull { it.sceneMs == scene.center && it.strong }?.lagMs
+            ?: (decision() as? IncluderHybridSync.Offset)?.offsetMs ?: 0L
+
+    fun decision(): Decision = IncluderHybridSync.decide(signals, pcm, openings)
+
+    fun result(): HybridResult {
+        val decision = decision()
+        if (decision is IncluderHybridSync.Offset && disputed.isNotEmpty()) {
+            // Different speaking voices can pull one legacy transient detector off the common
+            // score. A local conflict needs independent, strong evidence including THAT window.
+            val supported = signals.filter { IncluderHybridSync.isStrong(it) }.map { it.sceneMs } +
+                pcm.filter { it.strong }.map { it.sceneMs }
+            for (time in disputed) {
+                if (time !in supported || supported.none { abs(it - time) >= IncluderHybridSync.MIN_SCENE_GAP_MS }) {
+                    return explain(IncluderHybridSync.Conflict, signals, false)
+                }
+            }
+        }
+        if (checked.isEmpty() && signals.isEmpty()) return unavailable("не удалось сопоставить фрагменты")
+        return explain(decision, signals, pcm.any { it.strong })
+    }
+}
+
 /**
- * One sequential probe at a time: the player may already be using the device's only video decoder.
- * The landmark matcher and the older transient matcher share each PCM pair. No seek on the live player.
+ * Probe at most two audio windows concurrently. Source callbacks inherit the player's dispatcher;
+ * only CPU analysis runs on Default. A slow optional video check cannot discard a proven audio lag.
  */
 internal suspend fun alignHybrid(
     scenes: List<Scene>,
@@ -80,7 +130,8 @@ internal suspend fun alignHybrid(
     frames: (suspend (startMs: Long, dub: Boolean) -> List<VideoFrame>)? = null,
     wanted: () -> Boolean = { true },
     progress: (String) -> Unit = {},
-    budgetMs: Long = 55_000L,
+    budgetMs: Long = 25_000L,
+    parallelism: Int = 1,
 ): HybridResult = coroutineScope {
     suspend fun active() {
         currentCoroutineContext().ensureActive()
@@ -89,6 +140,98 @@ internal suspend fun alignHybrid(
     active()
     val targets = windows(scenes)
     if (targets.isEmpty()) return@coroutineScope unavailable("нет фрагментов для сравнения")
+    val limit = budgetMs.coerceIn(0L, 25_000L)
+    val width = parallelism.coerceIn(1, 2)
+    val findings = Findings(targets)
+    val audioBudget = if (frames == null) limit * 95 / 100 else limit * 62 / 100
+    val audioSlot = minOf(6_000L, audioBudget / if (width == 2) 2 else 3)
+
+    suspend fun audio(scene: Scene): AudioWindow? = readWindow(audioSlot) {
+        val picture = samples(scene.startMs, false)
+        active()
+        // Fingerprints can use a clipped source even when the transient matcher needs six seconds.
+        if (picture.size < 48_000 || picture.none { abs(it) > 0.0001f }) return@readWindow null
+        val donor = samples(scene.startMs, true)
+        active()
+        if (donor.size < 48_000) return@readWindow null
+        withContext(Dispatchers.Default) {
+            val pcm = async { IncluderSync.analyse(picture, donor) }
+            val fingerprint = IncluderAudioFingerprint.match(picture, donor)?.toObservation(scene.center)
+            AudioWindow(fingerprint, pcm.await())
+        }
+    }
+
+    var next = 0
+    suspend fun probeAudio() {
+        while (next < targets.size) {
+            active()
+            // The first pair is independent. Probe a third on disagreement (drift vs cut)
+            // or when there is no visual guard. Reserve a fourth for a missing/weak result.
+            val count = if (next == 0) width.coerceAtMost(targets.size) else 1
+            val batch = targets.subList(next, next + count)
+            val replies = coroutineScope {
+                batch.mapIndexed { i, scene ->
+                    async {
+                        active()
+                        progress("Звук · " + (next + i + 1) + "/" + targets.size + " · " + scene.label + "…")
+                        audio(scene)
+                    }
+                }.awaitAll()
+            }
+            active()
+            batch.zip(replies).forEach { (scene, data) -> if (data != null) findings.audio(scene, data) }
+            next += count
+            val current = findings.decision()
+            if (current is IncluderHybridSync.Drift || (current == IncluderHybridSync.Conflict && next >= 3)) break
+            if (current is IncluderHybridSync.Offset && (frames != null || next >= 3)) break
+        }
+    }
+
+    suspend fun probeVideo(proven: Boolean) {
+        val capture = frames ?: return
+        var checkedNewStory = false
+        // Verify a different story scene where possible. Do not spend the full budget trying
+        // every decoder again after an audio consensus, but never ignore a real visual veto.
+        val visual = targets.sortedWith(compareBy<Scene> { it.opening }.thenBy { it.center in findings.checked }).take(3)
+        val visualBudget = if (proven) minOf(2_500L, limit / 6) else minOf(8_500L, limit / 3)
+        val slot = if (proven) visualBudget else visualBudget / 2
+        withTimeoutOrNull(visualBudget) {
+            for ((i, scene) in visual.withIndex()) {
+                active()
+                progress("Кадры · " + (i + 1) + "/" + visual.size + " · " + scene.label + "…")
+                val signal = readWindow(slot) {
+                    val picture = capture(scene.startMs, false)
+                    active()
+                    if (picture.isEmpty()) return@readWindow null
+                    // A hint moves only the capture window. The actual timestamps already include this lag.
+                    val hint = findings.hint(scene)
+                    val donorStart = if (abs(hint) >= 2_500L) (scene.startMs + hint).coerceAtLeast(0L) else scene.startMs
+                    val donor = capture(donorStart, true)
+                    active()
+                    if (donor.isEmpty()) return@readWindow null
+                    withContext(Dispatchers.Default) {
+                        IncluderVisualFingerprint.match(picture, donor)?.toObservation(scene.center)
+                    }
+                }
+                active()
+                if (signal != null) findings.video(signal)
+                if (proven && !scene.opening && signal != null && IncluderHybridSync.isStrong(signal)) {
+                    checkedNewStory = scene.center !in findings.checked
+                    break
+                }
+                if (findings.decision() is IncluderHybridSync.Offset && !proven) break
+            }
+        }
+        // Unsupported or slow video is not a veto. If only two audio windows were read, try a
+        // bounded third story guard for an edit later in the episode. Timeout keeps the pair.
+        if (proven && !checkedNewStory && next == 2 && findings.decision() is IncluderHybridSync.Offset) {
+            val guard = targets.drop(next).firstOrNull { !it.opening } ?: return
+            active()
+            progress("Проверяем звук · " + guard.label + "…")
+            withTimeoutOrNull(minOf(2_000L, limit / 6)) { audio(guard) }?.let { findings.audio(guard, it) }
+        }
+    }
+
     val owner = currentCoroutineContext()[kotlinx.coroutines.Job]!!
     val monitor = launch {
         while (isActive) {
@@ -100,120 +243,15 @@ internal suspend fun alignHybrid(
         }
     }
     try {
-        withTimeoutOrNull(budgetMs.coerceAtMost(55_000L)) {
-            val observations = mutableListOf<Observation>()
-            val legacy = mutableListOf<PcmMatch>()
-            var conflict = false
-            val checked = mutableListOf<Long>()
-
-            val audioFinished = withTimeoutOrNull(if (frames == null) 50_000L else 33_000L) {
-                for ((i, scene) in targets.withIndex()) {
-                    active()
-                    progress("Звук · " + (i + 1) + "/" + targets.size + " · " + scene.label + "…")
-                    val data = readWindow(12_000) {
-                        val picture = samples(scene.startMs, false)
-                        active()
-                        if (picture.size < 96_000 || picture.none { abs(it) > 0.0001f }) return@readWindow null
-                        val donor = samples(scene.startMs, true)
-                        active()
-                        if (donor.size < 96_000) return@readWindow null
-                        withContext(Dispatchers.Default) {
-                            val center = scene.startMs + IncluderSync.WINDOW_MS / 2
-                            // CPU-only on the same immutable buffers. Decoder probes themselves stay sequential.
-                            val pcm = async { IncluderSync.analyse(picture, donor) }
-                            val fingerprint = IncluderAudioFingerprint.match(picture, donor)?.toObservation(center)
-                            AudioWindow(fingerprint, pcm.await())
-                        }
-                    } ?: continue
-                    checked += scene.startMs
-                    data.fingerprint?.let { observations += it }
-                    when (val pcm = data.pcm) {
-                        is Evidence.Aligned -> legacy += PcmMatch(scene, pcm)
-                        Evidence.Conflict -> conflict = true
-                        null -> Unit
-                    }
-                }
-                true
-            } == true
+        withTimeoutOrNull(limit) {
+            withTimeoutOrNull(audioBudget) { probeAudio() }
             active()
-            val preliminary = IncluderHybridSync.decide(observations)
-            if (preliminary == IncluderHybridSync.Conflict || preliminary is IncluderHybridSync.Drift) {
-                return@withTimeoutOrNull explain(preliminary, observations)
+            val preliminary = findings.decision()
+            if (preliminary != IncluderHybridSync.Conflict && preliminary !is IncluderHybridSync.Drift) {
+                probeVideo(preliminary is IncluderHybridSync.Offset)
+                active()
             }
-            if (frames != null) {
-                // Check the main cut first: two versions may share an identical opening but have different edits.
-                val visual = targets.take(3).sortedBy { it.aniSkipOpening }
-                withTimeoutOrNull(18_000L) {
-                    for ((i, scene) in visual.withIndex()) {
-                        active()
-                        progress("Кадры · " + (i + 1) + "/" + visual.size + " · " + scene.label + "…")
-                        val signal = readWindow(8_500L) {
-                            val picture = frames(scene.startMs, false)
-                            active()
-                            if (picture.isEmpty()) return@readWindow null
-                            // Centre only the donor capture on a reliable large lag. The matcher still sees
-                            // the original presentation times, so the hint is never added to its result.
-                            val center = scene.startMs + IncluderSync.WINDOW_MS / 2
-                            val hint = observations.firstOrNull {
-                                it.sceneMs == center && it.modality == Modality.AUDIO && IncluderHybridSync.isStrong(it)
-                            }?.lagMs ?: legacy.firstOrNull { it.scene == scene && it.match.strong }?.match?.offset
-                                ?: (preliminary as? IncluderHybridSync.Offset)?.offsetMs ?: 0L
-                            val donorStart = if (abs(hint) >= 2_500L) (scene.startMs + hint).coerceAtLeast(0L) else scene.startMs
-                            val donor = frames(donorStart, true)
-                            active()
-                            if (donor.isEmpty()) return@readWindow null
-                            withContext(Dispatchers.Default) {
-                                IncluderVisualFingerprint.match(picture, donor)
-                                    ?.toObservation(scene.startMs + IncluderSync.WINDOW_MS / 2)
-                            }
-                        }
-                        if (signal != null) observations += signal
-                    }
-                }
-            }
-            active()
-            val decision = IncluderHybridSync.decide(observations)
-            if (decision is IncluderHybridSync.Drift || decision == IncluderHybridSync.Conflict) {
-                return@withTimeoutOrNull explain(decision, observations)
-            }
-            // Never use the first OP early. Strong disagreements are evidence of different cuts, not noise.
-            val offsets = legacy.map { it.match.offset }
-            if (conflict || (offsets.isNotEmpty() && offsets.max() - offsets.min() > 30L)) {
-                return@withTimeoutOrNull explain(IncluderHybridSync.Conflict, observations)
-            }
-            if (decision is IncluderHybridSync.Offset) {
-                val reliablePcm = legacy.filter { it.match.strong }
-                if (reliablePcm.any { pcm -> observations.any { IncluderHybridSync.vetoes(it, pcm.match.offset) } }) {
-                    return@withTimeoutOrNull explain(IncluderHybridSync.Conflict, observations)
-                }
-                if (reliablePcm.isNotEmpty() &&
-                    observations.none { it.modality == Modality.AUDIO && IncluderHybridSync.isStrong(it) }
-                ) {
-                    return@withTimeoutOrNull HybridResult(IncluderHybridSync.Offset(reliablePcm.first().match.offset), "Звук и кадры")
-                }
-                return@withTimeoutOrNull explain(decision, observations)
-            }
-
-            val preferred = legacy.firstOrNull { !it.scene.aniSkipOpening } ?: legacy.firstOrNull()
-            if (preferred != null) {
-                val single = targets.size == 1 && !preferred.scene.aniSkipOpening && preferred.match.strong
-                val gap = IncluderHybridSync.MIN_SCENE_GAP_MS
-                val center = preferred.scene.startMs + IncluderSync.WINDOW_MS / 2
-                val opening = preferred.scene.aniSkipOpening && preferred.match.uniqueOpening && audioFinished &&
-                    (targets.size == 1 || observations.any {
-                        abs(it.sceneMs - center) >= gap && IncluderHybridSync.isStrong(it) &&
-                            !IncluderHybridSync.vetoes(it, preferred.match.offset)
-                    })
-                val spread = legacy.maxOf { it.scene.startMs } - legacy.minOf { it.scene.startMs }
-                if (spread >= gap || single || opening) {
-                    val offset = preferred.match.offset
-                    if (observations.any { IncluderHybridSync.vetoes(it, offset) }) {
-                        return@withTimeoutOrNull explain(IncluderHybridSync.Conflict, observations)
-                    }
-                    return@withTimeoutOrNull HybridResult(IncluderHybridSync.Offset(offset), preferred.scene.label)
-                }
-            }
-            unavailable(if (checked.isEmpty() && observations.isEmpty()) "не удалось сопоставить фрагменты" else "нет надёжного совпадения")
+            findings.result()
         } ?: unavailable("истекло время подгонки")
     } finally {
         monitor.cancel()

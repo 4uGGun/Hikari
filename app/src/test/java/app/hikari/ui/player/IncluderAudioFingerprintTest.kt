@@ -2,6 +2,7 @@ package app.hikari.ui.player
 
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 import org.junit.Assert.*
@@ -97,5 +98,44 @@ class IncluderAudioFingerprintTest {
         val dub = FloatArray(source.size) { 0.45f * shifted[it] + (rng.nextFloat() - 0.5f) * 0.005f }
         val hit = requireNotNull(IncluderAudioFingerprint.match(source, dub))
         assertTrue(hit.toString(), abs(hit.offsetMs + 577) <= 10)
+    }
+
+    @Test fun weakSharedBackingSurvivesCompetingDubsAndQuantizationOnAShortClip() {
+        val music = soundtrack(5, 6)
+        val noiseA = soundtrack(117, 6)
+        val noiseB = soundtrack(235, 6)
+        val voiceA = voice(10, music.size)
+        val voiceB = voice(13, music.size)
+        val a = FloatArray(music.size) { 0.22f * music[it] + 0.26f * voiceA[it] + 0.34f * noiseA[it] }
+        for (lag in listOf(-1403, 1245)) {
+            val shared = shift(music, lag)
+            val b = FloatArray(music.size) {
+                val mixed = 0.22f * shared[it] + 0.38f * voiceB[it] + 0.34f * noiseB[it]
+                (mixed * 250).roundToInt() / 250f
+            }
+            val hit = requireNotNull(IncluderAudioFingerprint.match(a, b))
+            assertTrue(hit.toString(), abs(hit.offsetMs - lag) <= 10 && hit.confidence >= 0.75)
+        }
+    }
+
+    @Test fun fourteenSecondsKeepTheFullSearchRangeWithOddAndEvenFrameCounts() {
+        val music = soundtrack(15, 14)
+        for (lag in listOf(-8000, 8000)) {
+            val dub = shift(music, lag).copyOf(music.size - 160)
+            val hit = requireNotNull(IncluderAudioFingerprint.match(music, dub))
+            assertTrue(hit.toString(), abs(hit.offsetMs - lag) <= 10)
+        }
+    }
+
+    @Test fun aThreeSecondIdentOrLoopOverDifferentMixesCannotStandForTheEpisode() {
+        val a = soundtrack(8, 14)
+        val b = soundtrack(13, 14)
+        val c = soundtrack(15, 14)
+        val ident = b.copyOf()
+        a.copyInto(ident, 5 * rate, 5 * rate, 8 * rate)
+        assertNull(IncluderAudioFingerprint.match(a, ident))
+        val loopA = FloatArray(a.size) { a[it % 8057] * 0.55f + b[it] * 0.60f }
+        val loopB = FloatArray(a.size) { a[it % 8057] * 0.55f + c[it] * 0.60f }
+        assertNull(IncluderAudioFingerprint.match(loopA, loopB))
     }
 }

@@ -76,6 +76,7 @@ internal fun videoHttpProblem(code: Int): PlaybackProblem = when (code) {
 
 /** StreamProbe currently reports a fixed diagnostic string, not a status or media type. */
 internal fun probeProblem(reason: String): PlaybackProblem = when (reason) {
+    "сервер ответил 401" -> videoHttpProblem(401)
     "сервер ответил 403" -> videoHttpProblem(403)
     "сервер ответил 404" -> videoHttpProblem(404)
     "сервер ответил 410" -> videoHttpProblem(410)

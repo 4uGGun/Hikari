@@ -241,17 +241,22 @@ fun DetailsScreen(
     val catalogVoices by vm.catalogVoices.collectAsStateWithLifecycle()
     val voicesLoading by vm.catalogVoicesLoading.collectAsStateWithLifecycle()
     // A requested dub can require looking past the first sampled episode. Late sources join in place.
-    if ((picker && sortingOpen) || watchVoice != null || watchQuality != null) {
-        LaunchedEffect(state.options, watchVoice) { vm.loadWatchMetadata(state.options, voice = watchVoice) }
+    // When the filter is cleared from the page, also stop the old search with the sheet closed.
+    if ((picker && sortingOpen) || watchVoice != null || watchQuality != null || progress.voice != null) {
+        LaunchedEffect(state.options, watchVoice, state.catalog?.id) {
+            vm.loadWatchMetadata(state.options, voice = watchVoice)
+        }
     }
+    val awaitingVoice = progress.awaitingVoice(watchVoice)
     val watchOrder = WatchOrderUi(
         voice = watchVoice,
         quality = watchQuality,
         voices = remember(catalogVoices, watchMetadata) { watchVoices(catalogVoices, watchMetadata) },
         metadata = watchMetadata,
-        loading = metadataLoading || state.search.running || state.options.any { it.loading },
+        loading = metadataLoading || awaitingVoice ||
+            (watchVoice == null && (!auto.started || auto.running || progress.completed < progress.total)),
         catalogLoading = voicesLoading,
-        progress = progress,
+        progress = if (awaitingVoice) WatchMetaProgress(total = progress.total, voice = watchVoice) else progress,
         expanded = sortingOpen,
         onExpand = { sortingOpen = it },
         onChange = { voice, quality ->

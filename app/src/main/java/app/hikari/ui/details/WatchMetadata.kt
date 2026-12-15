@@ -9,15 +9,16 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
 
 internal data class WatchMeta(
     val voices: List<String> = emptyList(),
@@ -25,6 +26,8 @@ internal data class WatchMeta(
     /** Known formats for each dub; never assign another dub's quality to the requested dub. */
     val heightsByVoice: Map<String, List<Int>> = emptyMap(),
     val complete: Boolean = true,
+    /** Track/host labels can verify an exact selection later, but aren't menu suggestions on their own. */
+    val observedHeightsByVoice: Map<String, List<Int>> = emptyMap(),
 )
 
 internal data class WatchMetaProgress(
@@ -32,61 +35,90 @@ internal data class WatchMetaProgress(
     val total: Int = 0,
     /** Sources with an interrupted, unavailable or limited check and no confirmed match yet. */
     val incomplete: Int = 0,
+    val voice: String? = null,
 )
 
-private val carrier = setOf("kodik", "кодик", "sibnet", "сибнет", "сервер", "server", "плеер", "player")
-private val subtitles = setOf("субтитры", "subtitle", "subtitles", "sub", "subs")
+private val subtitles = setOf(
+    "субтитры", "субтитрами", "сабы", "суб", "субы", "subtitle", "subtitles", "sub", "subs", "fansub", "fansubs",
+)
+private val dubPrefix = Regex("""^\s*(?:озвучка|дубляж|dub|dubbing)\s*:""", RegexOption.IGNORE_CASE)
 private val nonDub = Regex(
-    """(?:видео|video|поток|stream|сервер|server|плеер|player|зеркало|mirror|kodik|кодик|sibnet|сибнет)(?:\s*\d+)?""",
+    """(?:видео|video|поток|stream|сервер|server|плеер|player|зеркало|mirror|хост|host|хостер|hoster|kodik|кодик|sibnet|сибнет)(?:\s*\d+)?""",
     RegexOption.IGNORE_CASE,
 )
 
 private fun words(text: String): List<String> =
     VideoPreference.dubKey(text.replace('ё', 'е', ignoreCase = true)).split(' ').filter(String::isNotEmpty)
 
-private fun canonicalVoice(words: List<String>): String = when (val key = words.joinToString(" ")) {
-    "anilibria tv" -> "anilibria"
-    else -> key
+private val libriaNames = setOf(
+    "anilibria", "ani libria", "анилибрия", "ани либрия", "анелибрия",
+    "aniliberty", "ani liberty", "анилиберти", "ани либерти",
+)
+
+/** Strip only known player labels at the edges. "Online", "Studio" and other team names matter. */
+private fun voiceKey(text: String): String? {
+    val tokens = words(text.replaceFirst(dubPrefix, ""))
+    if (tokens.any { it in subtitles }) return null
+    var first = 0
+    var end = tokens.size
+    while (first < end && nonDub.matches(tokens[first])) {
+        first++
+        if (first < end && tokens[first].all(Char::isDigit)) first++
+    }
+    while (first < end) {
+        val last = end - 1
+        val player = if (tokens[last].all(Char::isDigit)) last - 1 else last
+        if (player < first || !nonDub.matches(tokens[player])) break
+        end = player
+    }
+    if (first == end) return null
+    val key = tokens.subList(first, end).joinToString(" ")
+    // Shikimori uses the old and new names. Domain suffixes are aliases for this team only.
+    val brand = if (tokens[end - 1] == "tv" || tokens[end - 1] == "top") key.substringBeforeLast(' ') else key
+    return if (brand in libriaNames) "anilibria" else key
 }
 
 internal fun sameVoice(actual: String, requested: String): Boolean {
-    val all = words(actual)
-    val wanted = words(requested)
-    if (all.any { it in subtitles } || wanted.any { it in subtitles }) return false
-    val key = canonicalVoice(wanted)
-    if (key.isEmpty()) return actual.trim().equals(requested.trim(), ignoreCase = true)
-    return (listOf(actual) + actual.split('·', ':')).any { part ->
-        val tokens = words(part)
-        val unwrapped = tokens.dropWhile { it in carrier }.dropLastWhile { it in carrier }
-        canonicalVoice(tokens) == key || canonicalVoice(unwrapped) == key
-    }
+    val wanted = voiceKey(requested) ?: return false
+    return voiceKey(actual) == wanted
 }
 
-internal fun WatchMeta.hasVoice(voice: String): Boolean = voices.any { sameVoice(it, voice) }
+internal fun WatchMeta.hasVoice(voice: String): Boolean {
+    val wanted = voiceKey(voice) ?: return false
+    return voices.any { voiceKey(it) == wanted } || observedHeightsByVoice.keys.any { voiceKey(it) == wanted }
+}
 
 internal fun watchVoices(catalogVoices: List<String>, metadata: Map<Long, WatchMeta>): List<String> {
-    val catalog = catalogVoices.map(String::trim).filter(String::isNotEmpty)
-    val additional = metadata.values.flatMap { it.voices }
-        .filter { words(it).none { word -> word in subtitles } }
-        .filterNot { actual -> catalog.any { sameVoice(actual, it) } }
-    return (catalog + additional).map(String::trim).filter(String::isNotEmpty)
-        .distinctBy { canonicalVoice(words(it)).ifEmpty { it.lowercase() } }
-        .sortedBy(String::lowercase)
+    // One pass, catalogue spelling first; do not compare each source label with the entire catalogue.
+    val names = linkedMapOf<String, String>()
+    fun add(label: String) {
+        val key = voiceKey(label) ?: return
+        names.putIfAbsent(key, label.trim())
+    }
+    catalogVoices.forEach(::add)
+    metadata.values.forEach { it.voices.forEach(::add) }
+    return names.values.sortedBy(String::lowercase)
 }
 
-internal fun WatchMeta.heightsFor(voice: String?): List<Int> =
-    (if (voice.isNullOrBlank()) heights
-    else heightsByVoice.filterKeys { sameVoice(it, voice) }.values.flatten())
-        .filter { it > 0 }.distinct()
+internal fun WatchMeta.heightsFor(voice: String?): List<Int> {
+    if (voice.isNullOrBlank()) return heights.filter { it > 0 }.distinct()
+    val wanted = voiceKey(voice) ?: return emptyList()
+    return (heightsByVoice.asSequence() + observedHeightsByVoice.asSequence())
+        .filter { voiceKey(it.key) == wanted }
+        .flatMap { it.value }.filter { it > 0 }.distinct().toList()
+}
 
 internal fun Iterable<WatchMeta>.mergedWatchMeta(): WatchMeta {
     val meta = toList()
+    meta.singleOrNull()?.let { return it }
+    fun mergeHeights(select: (WatchMeta) -> Map<String, List<Int>>) = meta.flatMap { select(it).entries }
+        .groupBy({ it.key }, { it.value }).mapValues { it.value.flatten().distinct() }
     return WatchMeta(
         voices = meta.flatMap { it.voices }.distinct(),
         heights = meta.flatMap { it.heights }.distinct(),
-        heightsByVoice = meta.flatMap { it.heightsByVoice.entries }
-            .groupBy({ it.key }, { it.value }).mapValues { it.value.flatten().distinct() },
+        heightsByVoice = mergeHeights { it.heightsByVoice },
         complete = meta.all { it.complete },
+        observedHeightsByVoice = mergeHeights { it.observedHeightsByVoice },
     )
 }
 
@@ -116,64 +148,93 @@ internal suspend fun inspectWatchMeta(
     source: AnimeSource,
     episode: SEpisode,
     knownVoices: List<String>,
+    onPartial: (suspend (WatchMeta) -> Unit)? = null,
 ): WatchMeta = coroutineScope {
     val hosters = VideoResolver.hosters(source, episode)
-    val byHoster = ConcurrentHashMap<Int, List<Video>>()
-    hosters.forEachIndexed { index, hoster -> hoster.videoList?.let { byHoster[index] = it } }
-    val parallel = Semaphore(2)
-    withTimeoutOrNull(7_500) {
-        hosters.mapIndexedNotNull { index, hoster ->
-            if (index in byHoster.keys) null
-            else async {
-                parallel.withPermit {
-                    try {
-                        withTimeoutOrNull(4_000) { VideoResolver.videos(source, hoster) }
-                            ?.let { byHoster[index] = it }
-                    } catch (_: TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Other hosters can still confirm a dub.
+    val titles = hosters.map(VideoResolver::hosterTitle)
+    val videos = hosters.map { it.videoList }.toMutableList()
+    val pending = videos.indices.filter { videos[it] == null }
+    val known = linkedMapOf<String, String>()
+    knownVoices.forEach { label -> voiceKey(label)?.let { known.putIfAbsent(it, label.trim()) } }
+    fun snapshot() = watchSnapshot(titles, videos.toList(), known)
+
+    if (pending.isNotEmpty()) {
+        // Publish inline videos before starting slow mirrors. Only two requests per source;
+        // commits and callbacks are serialized so a late snapshot cannot overwrite a newer one.
+        if (videos.any { !it.isNullOrEmpty() }) onPartial?.invoke(snapshot())
+        val parallel = Semaphore(2)
+        val updates = Mutex()
+        withTimeoutOrNull(7_500) {
+            pending.map { index ->
+                async {
+                    val loaded = parallel.withPermit {
+                        try {
+                            withTimeoutOrNull(4_000) { VideoResolver.videos(source, hosters[index]) }
+                        } catch (_: TimeoutCancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            null
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null // Other hosters can still confirm a dub.
+                        }
+                    } ?: return@async
+                    updates.withLock {
+                        videos[index] = loaded
+                        if (loaded.isNotEmpty() && null in videos) onPartial?.invoke(snapshot())
                     }
                 }
-            }
-        }.awaitAll()
+            }.awaitAll()
+        }
     }
-    val choices = VideoChoices.of(hosters.mapIndexed { index, hoster ->
-        VideoResolver.hosterTitle(hoster) to byHoster[index]
-    })
-    // If the catalogue has not answered yet, recheck a legacy named hoster
-    // when the user eventually picks a dub instead of caching an unknown as a negative.
-    val possibleHosterDub = hosters.singleOrNull()?.let(VideoResolver::hosterTitle)
-        ?.takeUnless { nonDub.matches(it.trim()) || words(it).any { word -> word in subtitles } }
-    val needsCatalogueName = possibleHosterDub != null &&
-        knownVoices.none { sameVoice(possibleHosterDub, it) } &&
-        byHoster[0].orEmpty().any { video ->
-            HikariSource.declaredDub(video) == null && VideoPreference.dubKey(video.videoTitle).isBlank()
+    snapshot()
+}
+
+private enum class VoiceEvidence { DUB, HOSTER, AUDIO_TRACK }
+
+private fun watchSnapshot(
+    titles: List<String>,
+    videos: List<List<Video>?>,
+    known: Map<String, String>,
+): WatchMeta {
+    val choices = VideoChoices.of(titles.zip(videos))
+    val confirmed = linkedMapOf<String, MutableSet<Int>>()
+    val observed = linkedMapOf<String, MutableSet<Int>>()
+    fun record(label: String, height: Int, evidence: VoiceEvidence) {
+        val name = label.trim()
+        if (name == VideoChoices.OTHER_DUB || name == "Торренты") return
+        val key = voiceKey(name) ?: return
+        if (evidence != VoiceEvidence.DUB) {
+            val heights = observed.getOrPut(name) { linkedSetOf() }
+            if (height > 0) heights += height
         }
-    val confirmed = choices.variants.flatMap { variant ->
-        val video = byHoster[variant.hoster]?.getOrNull(variant.video) ?: return@flatMap emptyList()
+        val display = when {
+            evidence == VoiceEvidence.DUB -> name
+            // A recognized team on an actual audio track is stronger than a host or language label.
+            evidence == VoiceEvidence.AUDIO_TRACK && key == "anilibria" -> known[key] ?: "AniLibria"
+            else -> known[key] ?: return
+        }
+        val heights = confirmed.getOrPut(display) { linkedSetOf() }
+        if (height > 0) heights += height
+    }
+    for (variant in choices.variants) {
+        if (variant.dub == "Торренты") continue
+        val video = videos[variant.hoster]?.getOrNull(variant.video) ?: continue
         val declared = HikariSource.declaredDub(video)
-        val inferred = when {
-            declared != null -> declared
-            variant.dub.isNotBlank() -> variant.dub
-            hosters.size == 1 && VideoPreference.dubKey(video.videoTitle).isBlank() ->
-                VideoResolver.hosterTitle(hosters.single()).takeIf { server -> knownVoices.any { sameVoice(server, it) } }.orEmpty()
-            else -> ""
+        when {
+            // A package can explicitly declare no dub. Never substitute a host name in that case.
+            declared != null -> record(declared, variant.height, VoiceEvidence.DUB)
+            VideoPreference.dubKey(video.videoTitle).isBlank() ->
+                record(titles[variant.hoster], variant.height, VoiceEvidence.HOSTER)
+            else -> record(variant.dub, variant.height, VoiceEvidence.DUB)
         }
-        val namedTracks = video.audioTracks.mapNotNull { track ->
-            knownVoices.firstOrNull { sameVoice(track.lang, it) }
-        }
-        (listOf(inferred) + namedTracks).map(String::trim).filter {
-            it.isNotEmpty() && variant.dub != "Торренты" && it != VideoChoices.OTHER_DUB &&
-                !nonDub.matches(it) && words(it).none { word -> word in subtitles }
-        }.map { it to variant.height }
-    }.groupBy({ it.first }, { it.second })
-    WatchMeta(
+        for (track in video.audioTracks) record(track.lang, variant.height, VoiceEvidence.AUDIO_TRACK)
+    }
+    return WatchMeta(
         voices = confirmed.keys.toList(),
         heights = choices.qualities(null).filter { it > 0 },
-        heightsByVoice = confirmed.mapValues { it.value.filter { height -> height > 0 }.distinct() },
-        complete = byHoster.size == hosters.size && !needsCatalogueName,
+        heightsByVoice = confirmed.mapValues { it.value.toList() },
+        complete = null !in videos,
+        observedHeightsByVoice = observed.mapValues { it.value.toList() },
     )
 }

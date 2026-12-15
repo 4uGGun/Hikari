@@ -20,6 +20,7 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Rational
 import android.view.WindowManager
 import android.widget.Toast
@@ -86,7 +87,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import app.hikari.ui.shorts.captionAudio
 
 class PlayerActivity : ComponentActivity() {
@@ -373,7 +376,11 @@ class PlayerActivity : ComponentActivity() {
                         recoverMix(pb, "В выбранном потоке нет доступного звука.")
                         return
                     }
-                    if (alignment == null && pb.mix.audio !== pb.mix.picture) alignAudio(pb)
+                }
+                if (pb != null) {
+                    if (triedAsHls) vm.confirmHls(pb.token, audio = false)
+                    vm.prepareSkipTimes(pb, player.duration)
+                    if (alignment == null && pb.mix != null && pb.mix.audio !== pb.mix.picture) alignAudio(pb)
                 }
                 if (shortsMode) {
                     prepareShortClipWhenReady()
@@ -445,10 +452,8 @@ class PlayerActivity : ComponentActivity() {
                 return
             }
             val parsing = error.errorCode in PARSING_ERRORS
-            val unknownType = pb.mix?.let { it.picture.mime == null }
-                ?: ((pb.mimeType ?: guessMime(pb.video.videoUrl)) == null)
-            if (parsing && !triedAsHls && unknownType && (pb.mix == null || separate != null)) {
-                prepare(pb.copy(startPositionMs = player.currentPosition), asHls = true)
+            if (parsing && pb.canRetryHls(triedAsHls, separate != null)) {
+                prepare(pb.copy(startPositionMs = player.currentPosition.coerceAtLeast(0), resumePlaying = player.playWhenReady), asHls = true)
                 return
             }
             if (error.errorCode in UNEXPLAINED_ERRORS) {
@@ -495,7 +500,10 @@ class PlayerActivity : ComponentActivity() {
         if (separate == null && mix.audio !== mix.picture) {
             Diag.w("Player", "Синхронизация · $reason Пробуем раздельное воспроизведение")
             startSeparate(pb, appliedOffsetMs, player.currentPosition, player.playWhenReady)
-        } else vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, reason)
+        } else {
+            val failed = if (separate != null) FailedMixSide.Picture else null
+            vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, reason, failed)
+        }
     }
 
     private fun startSeparate(pb: Playback, offset: Long, position: Long, play: Boolean) {
@@ -522,8 +530,11 @@ class PlayerActivity : ComponentActivity() {
                 sound.trackSelectionParameters = sound.trackSelectionParameters.buildUpon().setOverrideForType(selection).build()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (separate === link && playbackState == Player.STATE_READY && !sound.currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
-                    vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "В потоке «${a.choice.label}» нет доступного звука.")
+                if (separate !== link || playbackState != Player.STATE_READY) return
+                if (!sound.currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
+                    vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "В потоке «${a.choice.label}» нет доступного звука.", FailedMixSide.Audio)
+                } else if (retried) {
+                    vm.confirmHls(pb.token, audio = true)
                 }
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -533,7 +544,7 @@ class PlayerActivity : ComponentActivity() {
                     openAudio()
                     return
                 }
-                vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "Озвучка «${a.choice.label}» · " + describe(error))
+                vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "Озвучка «${a.choice.label}» · " + describe(error), FailedMixSide.Audio)
             }
         })
         val video = mediaSource(v.video, v.headers, v.client, v.mime, triedAsHls && v.mime == null, includeAudio = false)
@@ -553,67 +564,107 @@ class PlayerActivity : ComponentActivity() {
     private fun alignAudio(pb: Playback) {
         val mix = pb.mix ?: return
         if (mix.audio === mix.picture || alignment?.isActive == true) return
-        val duration = IncluderSync.WINDOW_MS
-        val marks = vm.state.value.chapters + mix.audio.video.timestamps
-        val scenes = IncluderSync.scenes(player.currentPosition, player.duration, marks)
-        val selected = (separate?.audio ?: player).currentTracks.selectedAudioFormat()
+        alignmentStatus = ""
+        aligning = true
+        // Set the owner before it runs. A cancelled measurement must not clear a newer one's indicator.
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                measureAlignment(pb)
+            } finally {
+                if (alignment === coroutineContext[Job]) aligning = false
+            }
+        }
+        alignment = job
+        job.start()
+    }
+
+    private suspend fun measureAlignment(request: Playback) {
+        val started = SystemClock.elapsedRealtime()
+        val length = player.duration
+        val opening = vm.syncOpening(request, length)
+        val pb = vm.state.value.playback?.takeIf { it.token == request.token && it.episodeId == request.episodeId } ?: return
+        val mix = pb.mix ?: return
+        val sound = separate?.audio ?: player
+        val selected = sound.currentTracks.selectedAudioFormat()
         val external = selected?.externalAudio?.url ?: pb.selectAudioUrl?.takeIf { mix.audio.choice.original && selected == null }
+
+        fun wanted(): Boolean {
+            val now = vm.state.value.playback ?: return false
+            return current?.token == pb.token && now.token == pb.token && now.episodeId == pb.episodeId &&
+                now.mix?.picture?.video === mix.picture.video && now.mix?.audio?.video === mix.audio.video &&
+                now.selectAudioUrl == pb.selectAudioUrl && (separate?.audio ?: player) === sound
+        }
+
+        if (!wanted()) return
+        val scenes = IncluderSync.scenes(player.currentPosition, length, mix.picture.video.timestamps, aniSkip = opening)
+        val duration = IncluderSync.WINDOW_MS
+        fun asHls(dub: Boolean) = if (dub) selected?.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
+
         suspend fun samples(start: Long, dub: Boolean): FloatArray {
             val stream = if (dub) mix.audio else mix.picture
             val file = if (dub && external != null) stream.video.copy(videoUrl = external) else stream.video
             val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
-            val hls = mime == null && file === stream.video && if (dub) {
-                selected?.containerMimeType == MimeTypes.APPLICATION_M3U8
-            } else triedAsHls
+            val hls = mime == null && file === stream.video && asHls(dub)
             val source = mediaSource(file, stream.headers, stream.client, mime, hls, includeAudio = false, includeText = false)
             val clip = ClippingMediaSource.Builder(source).setStartPositionMs(start).setEndPositionMs(start + duration).build()
-            return captionAudio(this, clip, start, duration, preferred = selected?.takeIf { dub && external == null })
+            return captionAudio(this@PlayerActivity, clip, start, duration,
+                preferred = selected?.takeIf { dub && external == null }, wanted = ::wanted)
         }
-        aligning = true
-        alignment = lifecycleScope.launch {
-            var failed = 0
-            var finished = false
-            val match = withTimeoutOrNull(55_000) {
-                IncluderSync.findMatch(scenes, progress = { scene, i ->
-                    alignmentStatus = "${i + 1}/${scenes.size} · ${scene.label}…"
-                }, failed = { scene, error ->
-                    failed++
-                    val reason = (error as? PlaybackException)?.errorCodeName ?: error?.javaClass?.simpleName ?: "Мало звука или тайм-аут"
-                    Diag.w("Player", "Синхронизация · ${scene.label} · $reason")
-                }, samples = ::samples).also { finished = true }
+
+        suspend fun frames(start: Long, dub: Boolean): List<VideoFrame> {
+            val stream = if (dub) mix.audio else mix.picture
+            // The shorter frame sample and the PCM sample refer to the same point on the picture's clock.
+            val centered = start + (duration - SYNC_FRAME_WINDOW_MS).coerceAtLeast(0L) / 2
+            val torrent = if (TorrServerClient.streamTarget(stream.video.videoUrl) != null) vm.torrentStreamClient else null
+            return captureSyncFrames(
+                this@PlayerActivity, stream, applicationContext.container.videoClient,
+                stream.mime == null && asHls(dub), centered, torrentClient = torrent,
+            )
+        }
+
+        val result = alignHybrid(
+            scenes, ::samples, frames = if (pb.canMeasureFrames(external)) ::frames else null,
+            wanted = ::wanted, progress = { alignmentStatus = it },
+            budgetMs = 55_000L - (SystemClock.elapsedRealtime() - started),
+        )
+        currentCoroutineContext().ensureActive()
+        if (!wanted() || player.playbackState == Player.STATE_ENDED) return
+        val currentAudio = sound.currentTracks.selectedAudioFormat()
+        if (currentAudio?.externalAudio?.url != selected?.externalAudio?.url ||
+            (selected != null && currentAudio != null &&
+                (selected.language != currentAudio.language || selected.label != currentAudio.label))
+        ) {
+            alignmentStatus = "Аудиодорожка изменилась. Подгоните озвучку заново."
+            return
+        }
+        val match = result.decision as? IncluderHybridSync.Offset
+        if (match == null) {
+            alignmentStatus = "Синхронизация не подтверждена: " + result.status + ". Сдвиг не изменён."
+            if (!inPip && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                Toast.makeText(this@PlayerActivity, alignmentStatus, Toast.LENGTH_LONG).show()
             }
-            if (current?.token != pb.token || !isActive) return@launch
-            aligning = false
-            if (match == null) {
-                val reason = when {
-                    !finished -> "истекло время поиска"
-                    failed == scenes.size -> "не удалось прочитать звук"
-                    else -> "нет надёжного совпадения"
-                }
-                alignmentStatus = "Синхронизация не подтверждена: $reason. Сдвиг не изменён."
-                if (!inPip && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    Toast.makeText(this@PlayerActivity, alignmentStatus, Toast.LENGTH_LONG).show()
-                }
-                return@launch
-            }
-            val shift = if (kotlin.math.abs(match.offsetMs) < 60) 0L else match.offsetMs
-            val value = if (shift == 0L) "Звук совпадает" else "${if (shift > 0) "+" else ""}$shift мс"
-            alignmentStatus = "${match.scene.label} · $value"
-            Diag.i("Player", "Синхронизация · $alignmentStatus")
-            if (appliedOffsetMs == shift || player.playbackState == Player.STATE_ENDED) return@launch
-            appliedOffsetMs = shift
-            val link = separate
-            if (link != null) {
-                link.offsetMs = shift
-                link.follow(true)
-            } else if (shift < 0) {
-                startSeparate(pb, shift, player.currentPosition, player.playWhenReady)
-            } else {
-                previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
-                selectedAudioFor = -1
-                player.setMediaSource(mergedSource(mix, triedAsHls), player.currentPosition)
-                player.prepare()
-            }
+            return
+        }
+        val shift = if (kotlin.math.abs(match.offsetMs) < 60) 0L else match.offsetMs
+        val value = if (shift == 0L) "Звук совпадает" else (if (shift > 0) "+" else "") + shift + " мс"
+        alignmentStatus = result.status + " · " + value
+        Diag.i("Player", "Синхронизация · " + alignmentStatus)
+        if (appliedOffsetMs == shift) return
+        val position = player.currentPosition.coerceAtLeast(0)
+        val play = player.playWhenReady
+        appliedOffsetMs = shift
+        val link = separate
+        if (link != null) {
+            link.offsetMs = shift
+            link.follow(true)
+        } else if (shift < 0) {
+            startSeparate(pb, shift, position, play)
+        } else {
+            previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
+            selectedAudioFor = -1
+            player.setMediaSource(mergedSource(mix, triedAsHls), position)
+            player.prepare()
+            player.playWhenReady = play
         }
     }
 
@@ -1064,6 +1115,38 @@ class PlayerActivity : ComponentActivity() {
             return response + playbackProblem(error).message
         }
     }
+}
+
+/** A separate audio file has its own timeline: the donor's video cannot prove its offset. */
+internal fun Playback.canMeasureFrames(selectedExternal: String?): Boolean {
+    val pair = mix ?: return false
+    if (pair.audio === pair.picture || selectedExternal != null || selectAudioUrl != null) return false
+    if (pair.audio.mime?.startsWith("audio/", ignoreCase = true) == true) return false
+    val path = pair.audio.video.videoUrl.substringBefore('?').substringBefore('#')
+    return path.substringAfterLast('.', "").lowercase() !in setOf("mka", "m4a", "flac", "aac", "mp3", "ogg", "opus", "wav")
+}
+
+/** A merged failure is ambiguous: separate the two streams first. A shared stream needs no separation. */
+internal fun Playback.canRetryHls(tried: Boolean, separate: Boolean): Boolean {
+    if (tried) return false
+    val pair = mix ?: return mimeType == null && StreamProbe.guessMime(video.videoUrl) == null
+    return (separate || pair.audio === pair.picture) && pair.picture.mime == null
+}
+
+/** Preserve a successful format fallback when one half is replaced, without re-preparing playback. */
+internal fun Playback.withConfirmedHls(audio: Boolean): Playback {
+    val hls = MimeTypes.APPLICATION_M3U8
+    val pair = mix ?: return if (!audio && mimeType == null) copy(mimeType = hls) else this
+    val stream = if (audio) pair.audio else pair.picture
+    if (stream.mime != null) return this
+    val confirmed = stream.copy(mime = hls)
+    return copy(
+        mimeType = if (stream.choice.original) hls else mimeType,
+        mix = pair.copy(
+            audio = if (pair.audio === stream) confirmed else pair.audio,
+            picture = if (pair.picture === stream) confirmed else pair.picture,
+        ),
+    )
 }
 
 internal fun Tracks.selectedAudioFormat(): Format? {

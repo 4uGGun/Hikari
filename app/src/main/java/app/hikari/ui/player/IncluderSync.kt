@@ -20,10 +20,15 @@ internal object IncluderSync {
     private const val AGREEMENT_MS = 30L
     private const val PARTS = 3
 
-    data class Scene(val label: String, val startMs: Long)
+    data class Scene(val label: String, val startMs: Long, val aniSkipOpening: Boolean = false)
     data class Match(val scene: Scene, val offsetMs: Long)
 
-    fun scenes(position: Long, duration: Long, chapters: List<TimeStamp>): List<Scene> = buildList {
+    fun scenes(
+        position: Long,
+        duration: Long,
+        chapters: List<TimeStamp>,
+        aniSkip: List<TimeStamp> = emptyList(),
+    ): List<Scene> = buildList {
         val last = if (duration > 0) (duration - WINDOW_MS).coerceAtLeast(0) else Long.MAX_VALUE
         fun addScene(label: String, start: Long) {
             val actual = start.coerceIn(0, last)
@@ -34,20 +39,28 @@ internal object IncluderSync {
                 it.end - it.start >= 6 && (duration <= 0 || it.end * 1000 <= duration + 1000)
         }?.let { ((it.start + it.end) * 500).toLong() - WINDOW_MS / 2 }
 
+        // Only the current picture's AniSkip OP, never a source's title, mixed OP or the other dub's marks.
+        val op = aniSkip.firstOrNull {
+            it.type == ChapterType.Opening && it.start.isFinite() && it.end.isFinite() &&
+                it.start >= 0 && (it.end - it.start) * 1000 >= WINDOW_MS && it.end * 1000 <= duration
+        }
+        if (op != null) add(Scene("Опенинг AniSkip", ((op.start + op.end) * 500).toLong() - WINDOW_MS / 2, true))
         addScene("Текущая сцена", position - WINDOW_MS / 3)
         val ending = middle(ChapterType.Ending)
-        val opening = middle(ChapterType.Opening) ?: middle(ChapterType.MixedOp)
         if (ending != null) addScene("Эндинг", ending)
         else if (duration > 0) addScene("Конец серии", duration - minOf(65_000, duration / 4))
-        if (opening != null) addScene("Опенинг", opening)
-        else addScene("Начало серии", if (duration > 0) minOf(48_000, duration / 6) else 0)
+        if (op == null) {
+            val opening = middle(ChapterType.Opening) ?: middle(ChapterType.MixedOp)
+            if (opening != null) addScene("Опенинг", opening)
+            else addScene("Начало серии", if (duration > 0) minOf(48_000, duration / 6) else 0)
+        }
         if (duration > 0) addScene("Середина серии", duration / 2 - WINDOW_MS / 2)
     }
 
     /** A contradictory window suggests an edit or a different clock, not a single correctable delay. */
-    private sealed interface Evidence {
+    internal sealed interface Evidence {
         data object Conflict : Evidence
-        data class Aligned(val offset: Long, val strong: Boolean) : Evidence
+        data class Aligned(val offset: Long, val strong: Boolean, val uniqueOpening: Boolean) : Evidence
     }
 
     suspend fun findMatch(
@@ -75,14 +88,19 @@ internal object IncluderSync {
                 }
                 val dub = pair.second ?: continue // No second read for a silent reference.
                 val evidence = withContext(Dispatchers.Default) { analyse(pair.first, dub) } ?: continue
-                if (evidence !is Evidence.Aligned) return null
+                if (evidence !is Evidence.Aligned) {
+                    if (scene.aniSkipOpening) continue // A cut OP must not block two independent fallback scenes.
+                    return null
+                }
                 val match = Match(scene, evidence.offset)
-                // A short clip can have just one window; all three parts must independently agree.
-                if (scenes.size == 1) return match.takeIf { evidence.strong }
+                // Different spoken dubs may share only the opening song. Weak matches still need another scene.
+                if (scene.aniSkipOpening && evidence.uniqueOpening && first == null) return match
+                if (scenes.size == 1) return match.takeIf { !scene.aniSkipOpening && evidence.strong }
                 val previous = first
                 if (previous != null) {
                     // Prefer the scene closest to playback. A conflicting cut vetoes even a strong peak.
-                    return previous.takeIf { abs(it.offsetMs - match.offsetMs) <= AGREEMENT_MS }
+                    if (abs(previous.offsetMs - match.offsetMs) > AGREEMENT_MS) return null
+                    return if (previous.scene.aniSkipOpening) match else previous
                 }
                 first = match
             } catch (e: CancellationException) {
@@ -91,7 +109,7 @@ internal object IncluderSync {
                 failed(scene, e)
             }
         }
-        // A matching opening alone cannot prove how the rest of an episode is edited.
+        // No trusted anchor or second agreeing scene.
         return null
     }
 
@@ -142,7 +160,11 @@ internal object IncluderSync {
         return Array(bands.size) { Band(bands[it]) }
     }
 
-    private data class Peak(val index: Int, val score: Double, val margin: Double)
+    private data class Peak(val index: Int, val score: Double, val margin: Double) {
+        // For a one-scene decision, even a competing peak just 30–80 ms away is ambiguous.
+        fun isolated(scores: DoubleArray, gap: Double) =
+            scores.indices.none { abs(it - index) > 2 && score - scores[it] < gap }
+    }
 
     private fun peak(scores: DoubleArray): Peak {
         var best = 0
@@ -155,7 +177,7 @@ internal object IncluderSync {
     fun offsetMs(reference: FloatArray, dub: FloatArray): Long? =
         (analyse(reference, dub) as? Evidence.Aligned)?.offset
 
-    private fun analyse(reference: FloatArray, dub: FloatArray): Evidence? {
+    internal fun analyse(reference: FloatArray, dub: FloatArray): Evidence? {
         val n = minOf(reference.size, dub.size) / FRAME
         if (n < MIN_OVERLAP) return null
         val a = attacks(reference)
@@ -194,6 +216,11 @@ internal object IncluderSync {
         val high = maxOf(best.index, local.maxOf { it.index })
         if ((high - low) * 10L > AGREEMENT_MS) return Evidence.Conflict
         val strong = local.size == PARTS && local.all { it.margin >= 0.055 } && best.score >= 0.40 && best.margin >= 0.14
-        return Evidence.Aligned((best.index - range) * 10L, strong)
+        val lag = best.index - range
+        // At least three seconds per third, all within one frame. Reject a clipped search peak.
+        val uniqueOpening = strong && abs(lag) < range && n - abs(lag) >= 300 * PARTS &&
+            high - low <= 1 && best.score >= 0.50 && best.isolated(scores, 0.18) &&
+            local.indices.all { local[it].score >= 0.35 && local[it].isolated(parts[it], 0.10) }
+        return Evidence.Aligned(lag * 10L, strong, uniqueOpening)
     }
 }

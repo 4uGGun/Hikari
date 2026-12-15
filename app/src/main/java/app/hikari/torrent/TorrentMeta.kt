@@ -46,14 +46,14 @@ data class TorrentMeta(
 ) {
     companion object {
 
-        private val SIZE = Regex("""(?iu)(\d+(?:[.,]\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|ТБ|ГБ|МБ|КБ|Тб|Гб|Мб|Кб)\b""")
+        private val SIZE = Regex("""(?iu)(\d+(?:[.,]\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|ТБ|ГБ|МБ|КБ|Тб|Гб|Мб|Кб)(?![\p{L}\p{N}_])""")
 
         /**
          * «Seeders: 125», «Сиды 45», «↑ 125», «👤 66» (Torrentio), «S: 125». A bare letter needs its colon: «Frieren
          * S2» is the second season, not two seeders.
          */
         private val SEEDERS = Regex("""(?iu)(?:(?<!\p{L})(?:seed(?:er)?s?|сид(?:ы|ов|еры|еров|ер)?|раздают|раздающих)|[↑⬆▲]|👤|\bS(?=\s*[:=]))\s*[:=]?\s*(\d{1,7})\b""")
-        private val LEECHERS = Regex("""(?iu)(?:(?<!\p{L})(?:leech(?:er)?s?|пиры|пиров|личи|личей|качают)|[↓⬇▼]|\bL(?=\s*[:=]))\s*[:=]?\s*(\d{1,6})\b""")
+        private val LEECHERS = Regex("""(?iu)(?:(?<!\p{L})(?:leech(?:er)?s?|peers?(?=\s*[:=])|пиры|пиров|личи|личей|качают)|[↓⬇▼]|\bL(?=\s*[:=]))\s*[:=]?\s*(\d{1,6})\b""")
 
         private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "avi", "webm", "m4v", "ts", "m2ts", "mov", "wmv", "flv")
 
@@ -101,9 +101,9 @@ data class TorrentMeta(
                 ?.takeIf { it.any(Char::isLetter) }
         }
 
-        /** The count of seeders on a line already known to be the stats: the first number that is not the size. */
+        /** Keep legacy bare seeder counts, but never borrow the size or a labelled leecher count. */
         private fun seedersOnStatsLine(line: String): Int? =
-            BARE_COUNT.find(SIZE.replace(line, " "))?.groupValues?.get(1)?.toIntOrNull()
+            BARE_COUNT.find(LEECHERS.replace(SIZE.replace(line, " "), " "))?.groupValues?.get(1)?.toIntOrNull()
 
         /** «4k HDR», «1080p», «4k DV | HDR»: the quality such extensions write on a line before the torrent's name. */
         private val QUALITY_LINE = Regex("""(?i)^(?:\d{3,4}[pi]|[248]k|hdr\d*|dv|sdr|hevc|cam|scr|tc|ts|3d|unknown|[|+/\s])+$""")

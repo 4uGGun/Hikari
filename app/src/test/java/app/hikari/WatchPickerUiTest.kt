@@ -200,4 +200,37 @@ class WatchPickerUiTest {
         assertEquals(-1, order.quality)
         assertEquals(null, picked)
     }
+
+    @Test
+    fun aliasMatchRemainsSelectableWhileASecondProviderIsRetried() {
+        val confirmed = WatchMeta(listOf("AniLiberty"), listOf(1080), mapOf("AniLiberty" to listOf(1080)))
+        val similar = WatchMeta(listOf("AniLibria Extra"), listOf(2160), mapOf("AniLibria Extra" to listOf(2160)))
+        order = order.copy(
+            voice = "AniLibria", quality = -1, expanded = true,
+            metadata = mapOf(20L to confirmed),
+            progress = WatchMetaProgress(completed = 2, total = 2, incomplete = 1),
+        )
+        open()
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNodeWithText("Повторить проверку").performClick()
+        assertEquals(1, retries)
+        assertEquals(null, picked)
+
+        compose.runOnIdle {
+            order = order.copy(loading = true, progress = WatchMetaProgress(completed = 1, total = 2, incomplete = 0))
+        }
+        compose.onNodeWithText("Второй").assertIsDisplayed()
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNodeWithText("Все источники вместе").assertDoesNotExist()
+
+        compose.runOnIdle {
+            order = order.copy(
+                loading = false, metadata = order.metadata + (10L to similar),
+                progress = WatchMetaProgress(completed = 2, total = 2, incomplete = 0),
+            )
+        }
+        compose.onNodeWithText("Первый").assertDoesNotExist()
+        compose.onNodeWithText("Второй").performClick()
+        assertEquals(20L, picked)
+    }
 }

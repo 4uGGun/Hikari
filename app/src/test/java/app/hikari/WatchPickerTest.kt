@@ -5,6 +5,7 @@ import app.hikari.ui.details.FoundSource
 import app.hikari.ui.details.SourceOption
 import app.hikari.ui.details.WatchMeta
 import app.hikari.ui.details.WatchMetaProgress
+import app.hikari.ui.details.awaitingVoice
 import app.hikari.ui.details.needsWatchSource
 import app.hikari.ui.details.sortedWatchOptions
 import app.hikari.ui.details.WatchOrderUi
@@ -57,6 +58,14 @@ class WatchPickerTest {
         assertEquals("720p · Kodik · AniDUB", order.describe(option(10)))
         assertNull(order.describe(option(11)))
         assertNull(order.copy(voice = "Absent").describe(option(10)))
+
+        val audio = WatchMeta(
+            voices = listOf("Other"), heightsByVoice = mapOf("Other" to listOf(2160)),
+            observedHeightsByVoice = mapOf("Kodik · AniLiberty" to listOf(1080)),
+        )
+        val selected = order.copy(voice = "AniLibria", metadata = mapOf(10L to audio))
+        assertEquals("1080p · AniLibria", selected.describe(option(10)))
+        assertNull(selected.copy(voice = "AniDUB").describe(option(10)))
     }
 
     @Test
@@ -101,13 +110,60 @@ class WatchPickerTest {
         val first = requireNotNull(pending.filterStatus(auto, listOf(option(10))))
         assertTrue(first.checking)
         assertEquals(1, first.count)
+        assertEquals("Проверено: 1 из 3", first.counter)
+        assertEquals("Завершено проверок: 0 из 3", first.copy(progress = WatchMetaProgress(0, 3)).counter)
         val partial = pending.copy(progress = WatchMetaProgress(3, 3, 1))
         val empty = requireNotNull(partial.filterStatus(auto, emptyList()))
         assertTrue(empty.partial)
+        assertEquals("Полностью проверено: 2 из 3", empty.counter)
         assertFalse(empty.checking)
         val complete = pending.copy(progress = WatchMetaProgress(3, 3, 0))
         assertFalse(requireNotNull(complete.filterStatus(auto, emptyList())).partial)
         assertNull(complete.copy(voice = null).filterStatus(auto, emptyList()))
+    }
+
+    @Test
+    fun aLateCatalogueAliasKeepsTheCheckmarkAndDoesNotTriggerAnotherProbe() {
+        val changes = mutableListOf<Pair<String?, Int?>>()
+        val order = WatchOrderUi(
+            voice = "Kodik · AniLiberty", quality = 720, voices = listOf("AniDUB", "AniLibria"),
+            onChange = { voice, quality -> changes.add(voice to quality) },
+        )
+        assertEquals("AniLibria", order.displayVoice)
+        order.pickVoice("AniLibria")
+        assertTrue(changes.isEmpty())
+        order.pickVoice("AniDUB")
+        order.pickVoice(null)
+        assertEquals(listOf("AniDUB" to 720, null to 720), changes)
+        assertEquals("Kodik · AniLiberty", order.voice)
+    }
+
+    @Test
+    fun changingDubCannotReuseThePreviousEmptyStateOrProgress() {
+        val old = WatchMetaProgress(completed = 4, total = 4, incomplete = 1, voice = "AniLiberty")
+        assertTrue(old.awaitingVoice("AniDUB"))
+        assertTrue(WatchMetaProgress().awaitingVoice("AniLiberty"))
+        assertFalse(old.awaitingVoice("AniLibria"))
+        assertFalse(old.awaitingVoice(null))
+    }
+
+    @Test
+    fun aPendingTitleSearchHasItsOwnCounterAndPreservesConfirmedRows() {
+        val first = FoundSource(1, "First", "ru", loading = false)
+        val second = FoundSource(2, "Second", "ru")
+        val auto = FinderState(started = true, sources = listOf(first, second))
+        val order = WatchOrderUi(voice = "AniDUB", progress = WatchMetaProgress(1, 1, 0))
+        val visible = listOf(option(10, 1))
+        val current = requireNotNull(order.filterStatus(auto, visible))
+        assertTrue(current.checking)
+        assertEquals("Поиск тайтла: 1 из 2", current.titleSearch)
+        assertEquals(1, current.count)
+        val done = auto.copy(sources = listOf(first, second.copy(loading = false, error = "HTTP 503")))
+        val finished = requireNotNull(order.filterStatus(done, visible))
+        assertFalse(finished.checking)
+        assertTrue(finished.partial)
+        assertNull(finished.titleSearch)
+        assertEquals(1, finished.count)
     }
 
     @Test

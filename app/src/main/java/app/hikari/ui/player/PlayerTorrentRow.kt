@@ -54,19 +54,29 @@ internal fun peersText(meta: TorrentMeta): String = when {
     else -> "раздающих: нет данных"
 }
 
+/** Other sources advertise counts in their titles; no tracker lookup is pending for these rows. */
+internal fun picturePeersText(meta: TorrentMeta): String =
+    "Сиды: ${meta.seeders?.takeIf { it >= 0 } ?: "—"} · Пиры: ${meta.leechers?.takeIf { it >= 0 } ?: "—"}"
+
+internal fun pictureSizeText(meta: TorrentMeta): String =
+    meta.sizeBytes?.takeIf { it > 0 }?.let { TorrentMeta.sizeText(it) } ?: "Размер: —"
+
 /**
  * A torrent in the list of videos: its name, then chips — the peers (coloured by how alive it is), the size, the
  * site, the release group and the quality. Its audio tracks are chosen in the player once it plays.
  */
 @Composable
-internal fun TorrentOptionRow(meta: TorrentMeta, fallbackTitle: String, selected: Boolean, onClick: () -> Unit) {
+internal fun TorrentOptionRow(
+    meta: TorrentMeta, fallbackTitle: String, selected: Boolean,
+    pictureQuality: String? = null, enabled: Boolean = true, onClick: () -> Unit,
+) {
     Row(
         Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp)
             .clip(RoundedCornerShape(corner(16)))
             .background(if (selected) Color.White.copy(alpha = 0.10f) else Color.Transparent)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -80,13 +90,20 @@ internal fun TorrentOptionRow(meta: TorrentMeta, fallbackTitle: String, selected
             )
             Spacer(Modifier.height(6.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                PeersChip(meta)
-                meta.sizeBytes?.let { TorrentChip(TorrentMeta.sizeText(it), Icons.Rounded.SdStorage) }
-                // A site named like its group (AniLibria) is said once, by the group.
-                meta.site?.takeIf { site -> !site.equals(meta.group, ignoreCase = true) }?.let { TorrentChip(it, Icons.Rounded.Public) }
-                meta.group?.let { TorrentChip(it) }
-                meta.tags.take(4).forEach { TorrentChip(it) }
-                meta.files?.takeIf { it > 1 }?.let { TorrentChip(plural(it, "файл", "файла", "файлов"), Icons.Rounded.FolderOpen) }
+                if (pictureQuality != null) {
+                    TorrentChip(pictureQuality)
+                    PeersChip(meta, picturePeersText(meta))
+                    TorrentChip(pictureSizeText(meta), Icons.Rounded.SdStorage)
+                    meta.group?.let { TorrentChip(it) }
+                } else {
+                    PeersChip(meta)
+                    meta.sizeBytes?.let { TorrentChip(TorrentMeta.sizeText(it), Icons.Rounded.SdStorage) }
+                    // A site named like its group (AniLibria) is said once, by the group.
+                    meta.site?.takeIf { site -> !site.equals(meta.group, ignoreCase = true) }?.let { TorrentChip(it, Icons.Rounded.Public) }
+                    meta.group?.let { TorrentChip(it) }
+                    meta.tags.take(4).forEach { TorrentChip(it) }
+                    meta.files?.takeIf { it > 1 }?.let { TorrentChip(plural(it, "файл", "файла", "файлов"), Icons.Rounded.FolderOpen) }
+                }
             }
         }
         if (selected) {
@@ -103,7 +120,7 @@ internal fun displayName(meta: TorrentMeta): String =
     if (meta.group == null) meta.name else meta.name.replace(Regex("""^\s*\[[^\]]+]\s*"""), "").ifBlank { meta.name }
 
 @Composable
-private fun PeersChip(meta: TorrentMeta) {
+private fun PeersChip(meta: TorrentMeta, text: String = peersText(meta)) {
     val color = seedersColor(meta.seeders)
     Row(
         Modifier
@@ -111,12 +128,12 @@ private fun PeersChip(meta: TorrentMeta) {
             .clip(CircleShape)
             .background(color.copy(alpha = 0.16f))
             .padding(horizontal = 8.dp)
-            .semantics(mergeDescendants = true) { contentDescription = peersText(meta) },
+            .semantics(mergeDescendants = true) { contentDescription = text },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(7.dp).clip(CircleShape).background(color))
         Spacer(Modifier.width(6.dp))
-        Text(peersText(meta), style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(text, style = MaterialTheme.typography.labelMedium, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 

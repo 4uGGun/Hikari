@@ -44,6 +44,7 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -90,6 +91,23 @@ data class Playback(
     val mix: IncluderMix? = null,
     val resumePlaying: Boolean = true,
 )
+
+internal enum class FailedMixSide { Audio, Picture }
+
+/** Only a separate player can identify the bad side. Restoring one original makes a second attempt impossible. */
+internal fun Playback.recoverMixSide(failed: FailedMixSide?, original: IncluderChoice?): IncluderMix? {
+    val pair = mix ?: return null
+    if (failed == null || original == null || !original.original) return null
+    if (pair.audio.video.videoUrl == pair.picture.video.videoUrl ||
+        pair.audio.choice.original || pair.picture.choice.original ||
+        pair.audio.choice.sourceId == original.sourceId || pair.picture.choice.sourceId == original.sourceId
+    ) return null
+    val fallback = IncluderStream(original, video, headers, mimeType, restrictedClient)
+    return when (failed) {
+        FailedMixSide.Audio -> pair.copy(audio = fallback)
+        FailedMixSide.Picture -> pair.copy(picture = fallback, best = false)
+    }
+}
 
 /** The next episode made ready in advance: its servers, their videos and the one to start with ([h], [v]). */
 private class Prepared(
@@ -153,9 +171,9 @@ data class PlayerState(
         }
     }
 
-    /** Marked parts of the video: the source's own marks, else the ones from AniSkip. */
+    /** Keep the picture's own marks, filling only missing kinds from AniSkip. */
     val chapters: List<TimeStamp>
-        get() = (playback?.mix?.picture?.video ?: playback?.video)?.timestamps?.takeIf { it.isNotEmpty() } ?: skipTimes
+        get() = mergedChapters((playback?.mix?.picture?.video ?: playback?.video)?.timestamps.orEmpty(), skipTimes)
 }
 
 /** The AniSkip marks of the video now playing, for the player settings where they can be corrected. */
@@ -169,6 +187,18 @@ data class SkipInfo(
     val hasEnding: Boolean = ending != null,
 )
 
+/** Mixed openings share a skip-button category with OP but cannot establish a trusted audio offset. */
+internal fun Playback.syncOpenings(marks: List<SkipMark>, durationMs: Long, correction: SkipShift): List<TimeStamp> {
+    if (durationMs <= 0) return emptyList()
+    val openings = marks.filter {
+        it.type == ChapterType.Opening && it.start.isFinite() && it.end.isFinite() &&
+            it.start >= 0 && it.end > it.start && it.episodeLength.isFinite() && it.episodeLength >= 0
+    }
+    // A hand adjustment of the original release is not a measurement of another provider's picture.
+    val shift = if (mix?.picture?.choice?.original == false) SkipShift() else correction
+    return SkipAlign.align(openings, durationMs / 1000.0, shift).stamps
+}
+
 class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
@@ -179,8 +209,11 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     private var source: AnimeSource? = null
     private var anime: AnimeEntity? = null
 
-    /** The episode AniSkip was asked about (once per episode). */
+    /** One lookup per episode; only a thrown failure allows one later retry. */
     private var skipLookup: Long? = null
+    private var skipRetryAtMs: Long? = null
+    private var skipLookupJob: Job? = null
+    private var skipLengthToken: Int? = null
 
     /** Everything AniSkip knows about the episode, before it is placed on the video now playing. */
     private var skipMarks: List<SkipMark> = emptyList()
@@ -328,7 +361,11 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         failed.clear()
         hosterList = emptyList()
         autoSelected = true
+        skipLookupJob?.cancel()
+        skipLookupJob = null
         skipLookup = null
+        skipRetryAtMs = null
+        skipLengthToken = null
         skipMarks = emptyList()
         skipPlacedFor = null
         val idx = list.indexOfFirst { it.id == ep.id }
@@ -1123,6 +1160,13 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
     }
 
+    internal fun confirmHls(token: Int, audio: Boolean) {
+        _state.update { state ->
+            val playback = state.playback?.takeIf { it.token == token } ?: return@update state
+            state.copy(playback = playback.withConfirmedHls(audio))
+        }
+    }
+
     private class MixFailure(val reason: String) : Exception()
 
     private suspend fun mixStream(choice: IncluderChoice, pb: Playback): IncluderStream {
@@ -1153,7 +1197,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
                 emptyMap(), StreamProbe.guessMime(stream.url), null, stream.hash)
         }
         val headers = VideoResolver.headersFor(src, resolved)
-        val probe = when (val result = StreamProbe.probe(videoClient(src), resolved.videoUrl, headers)) {
+        val probe = when (val result = StreamProbe.probe(videoClient(src), resolved.videoUrl, headers, verify = true)) {
             is StreamProbe.Result.Playable -> result
             is StreamProbe.Result.Broken -> throw MixFailure(result.reason)
         }
@@ -1271,19 +1315,26 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
 
     private fun switchMix(pb: Playback, next: IncluderMix?, ms: Long, playing: Boolean) {
         token++
-        _state.update { it.copy(status = null, error = null, playback = pb.copy(
+        _state.update { it.copy(status = null, error = null, skipTimes = emptyList(), skip = null, playback = pb.copy(
             token = token, mix = next, startPositionMs = ms.coerceAtLeast(0), resumePlaying = playing,
         )) }
     }
 
-    fun includerFailed(failedToken: Int, ms: Long, playing: Boolean, reason: String) {
-        val pb = _state.value.playback ?: return
-        if (pb.token != failedToken || pb.mix == null) return
+    internal fun includerFailed(failedToken: Int, ms: Long, playing: Boolean, reason: String, failed: FailedMixSide?) {
+        val state = _state.value
+        val pb = state.playback ?: return
+        if (pb.token != failedToken || pb.mix == null || pb.episodeId != state.episode?.id) return
         mixJob?.cancel()
-        rememberedPair = null
+        val kept = pb.recoverMixSide(failed, state.localChoices().firstOrNull { it.original })
+        rememberedPair = kept?.let { IncluderPair(it.audio.choice, it.picture.choice, it.remember, it.best).saved() }
+        val recovery = when {
+            kept == null -> "Вернули исходное видео и звук"
+            failed == FailedMixSide.Audio -> "Вернули исходную озвучку, видео не меняли"
+            else -> "Вернули исходное видео, озвучку не меняли"
+        }
         Diag.w(TAG, "Другой источник · $reason")
-        _messages.trySend("$reason Вернули исходное видео")
-        switchMix(pb, null, ms, playing)
+        _messages.trySend("$reason $recovery")
+        switchMix(pb, kept, ms, playing)
     }
 
     private fun releaseExtraTorrents() {
@@ -1457,31 +1508,66 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         }
     }
 
+    /** READY has a real picture duration before the first five-second progress update, even on pause. */
+    internal fun prepareSkipTimes(pb: Playback, durationMs: Long) {
+        val state = _state.value
+        val ep = state.episode ?: return
+        if (shortsMode || durationMs <= 0 || state.playback?.token != pb.token || ep.id != pb.episodeId) return
+        lookUpSkipTimes(ep, durationMs)
+    }
+
+    /** Join the episode's single lookup briefly. A late answer is still usable on manual realignment. */
+    internal suspend fun syncOpening(pb: Playback, durationMs: Long): List<TimeStamp> {
+        if (durationMs <= 0 || skipLookup != pb.episodeId || !c.settings.current.aniSkip) return emptyList()
+        skipLookupJob?.takeIf { it.isActive }?.let { job -> withTimeoutOrNull(1_500L) { job.join() } }
+        val state = _state.value
+        if (state.playback?.token != pb.token || state.episode?.id != pb.episodeId ||
+            skipLookup != pb.episodeId || skipLengthToken != pb.token || !c.settings.current.aniSkip
+        ) return emptyList()
+        val dub = state.hosters.getOrNull(pb.hosterIndex)?.name.orEmpty()
+        return pb.syncOpenings(skipMarks, durationMs, c.skipShifts.get(state.animeId, dub))
+    }
+
     /**
      * AniSkip marks of [ep]: asked once per episode, then placed on the video now playing — again after every
      * switch of the dub or the video, since another dub can have its own intro or a banner before the opening.
      */
     private fun lookUpSkipTimes(ep: EpisodeEntity, durationMs: Long) {
+        val state = _state.value
+        val playback = state.playback ?: return
+        if (durationMs <= 0 || playback.episodeId != ep.id || state.episode?.id != ep.id) return
+        if (!c.settings.current.aniSkip) {
+            skipPlacedFor = null
+            if (state.skip != null) _state.update { it.copy(skipTimes = emptyList(), skip = null) }
+            return
+        }
         skipLengthMs = durationMs
-        if (skipLookup == ep.id) {
+        skipLengthToken = playback.token
+        val retry = skipLookup == ep.id
+        val retryAt = skipRetryAtMs
+        if (retry && (retryAt == null || SystemClock.elapsedRealtime() < retryAt)) {
             placeSkipMarks()
             return
         }
-        if (!c.settings.current.aniSkip) return
-        // The source marked them itself; another of its dubs may not, then AniSkip is asked.
-        val playback = _state.value.playback
-        if ((playback?.mix?.picture?.video ?: playback?.video)?.timestamps?.isNotEmpty() == true) return
-        skipLookup = ep.id
+        val pair = playback.mix
+        val matchingAudio = pair != null && pair.audio !== pair.picture
+        if (!matchingAudio && !needsAniSkip((pair?.picture?.video ?: playback.video).timestamps)) return
         val number = ep.episodeNumber
-        if (number < 1f || number % 1f != 0f) return
-        val a = anime ?: return
-        viewModelScope.launch {
+        if (!number.isFinite() || number < 1f || number % 1f != 0f || number.toDouble() > Int.MAX_VALUE) return
+        val a = anime?.takeIf { it.id == ep.animeId } ?: return
+        skipLookup = ep.id
+        skipRetryAtMs = null
+        skipLookupJob = viewModelScope.launch {
             val marks = try {
-                val malId = malIdOf(a) ?: return@launch
+                val malId = malIdOf(a)?.takeIf { it > 0 } ?: return@launch
+                if (!c.settings.current.aniSkip || _state.value.episode?.id != ep.id) return@launch
                 c.aniSkip.marks(malId, number.toInt(), durationMs)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (!retry && _state.value.episode?.id == ep.id && isActive) {
+                    skipRetryAtMs = SystemClock.elapsedRealtime() + 10_000L
+                }
                 Diag.w(TAG, "AniSkip: ${e.message}")
                 return@launch
             }
@@ -1496,19 +1582,25 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
     private fun placeSkipMarks() {
         val s = _state.value
         val pb = s.playback ?: return
-        if (skipMarks.isEmpty() || skipLengthMs <= 0 || pb.episodeId != s.episode?.id) return
+        if (!c.settings.current.aniSkip || skipMarks.isEmpty() || skipLengthMs <= 0 ||
+            skipLengthToken != pb.token || pb.episodeId != s.episode?.id
+        ) return
         val lengthSec = skipLengthMs / 1000.0
         val key = pb.token.toString() + "|" + lengthSec.roundToLong()
         if (key == skipPlacedFor) return
         skipPlacedFor = key
         val dub = s.hosters.getOrNull(pb.hosterIndex)?.name.orEmpty()
-        val shift = c.skipShifts.get(s.animeId, dub)
+        val picture = pb.mix?.picture
+        val external = picture?.choice?.original == false
+        val native = mergedChapters((picture?.video ?: pb.video).timestamps, emptyList())
+        val editableEnding = !external && native.none { it.type == ChapterType.Ending }
+        val shift = if (external) SkipShift() else c.skipShifts.get(s.animeId, dub)
         val placed = SkipAlign.align(skipMarks, lengthSec, shift)
         val info = SkipInfo(
             dub = dub,
-            ending = placed.ending,
+            ending = placed.ending.takeIf { editableEnding },
             manual = !shift.isEmpty,
-            hasEnding = skipMarks.any { it.type == ChapterType.Ending },
+            hasEnding = editableEnding && skipMarks.any { it.type == ChapterType.Ending },
         )
         Diag.i(
             TAG,
@@ -1521,7 +1613,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
 
     fun markEnding(positionMs: Long) {
         val s = _state.value
-        val info = s.skip ?: return
+        val info = s.skip?.takeIf { it.hasEnding } ?: return
         val part = info.ending
             ?: SkipAlign.nearest(skipMarks, skipLengthMs / 1000.0, ending = true)
             ?: return

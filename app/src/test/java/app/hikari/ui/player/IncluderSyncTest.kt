@@ -36,6 +36,86 @@ class IncluderSyncTest {
         }
     }
 
+    private val op = TimeStamp(80.0, 170.0, "music", ChapterType.Opening)
+
+    @Test fun onlyACompleteVerifiedAniSkipOpeningGoesFirstAndNeverTwice() {
+        val near = IncluderSync.scenes(122_000, 1440_000, listOf(op), aniSkip = listOf(op))
+        assertEquals(116_000L, near.first().startMs)
+        assertTrue(near.first().aniSkipOpening)
+        assertEquals(1, near.count { it.startMs == 116_000L })
+        val untrusted = listOf(
+            op.copy(type = ChapterType.Ending), op.copy(type = ChapterType.MixedOp),
+            op.copy(type = ChapterType.Other, name = "Опенинг AniSkip"), op.copy(start = Double.NaN),
+            op.copy(start = -1.0), op.copy(end = Double.POSITIVE_INFINITY),
+            op.copy(end = 97.99), op.copy(end = 1441.0),
+        )
+        val normal = IncluderSync.scenes(380_000, 1440_000, listOf(op), aniSkip = untrusted)
+        assertFalse(normal.any { it.aniSkipOpening })
+        assertEquals(374_000L, normal.first().startMs)
+        assertFalse(IncluderSync.scenes(380_000, -1, emptyList(), listOf(op)).any { it.aniSkipOpening })
+    }
+
+    @Test fun trustedSongAloneCanSetTheDelayInEitherDirectionWithOnlyTwoReads() = runBlocking {
+        val scenes = IncluderSync.scenes(380_000, 1440_000, emptyList(), aniSkip = listOf(op))
+        assertEquals(listOf(116_000L, 374_000L, 1375_000L, 711_000L), scenes.map { it.startMs })
+        val music = scene(211)
+        for (lag in listOf(-2360, 0, 4040, 7250)) {
+            val reads = mutableListOf<Boolean>()
+            val match = IncluderSync.findMatch(scenes, { _, i -> assertEquals(0, i) }, { _, _ -> fail() }) { start, dub ->
+                assertEquals(116_000L, start)
+                reads.add(dub)
+                if (dub) shifted(music, lag).also { x -> for (i in x.indices) x[i] *= 0.6f } else music
+            }
+            assertEquals(listOf(false, true), reads)
+            assertEquals(lag.toLong(), match?.offsetMs)
+            assertTrue(match?.scene?.aniSkipOpening == true)
+        }
+    }
+
+    @Test fun sameNamedSourceOpeningIsNotAnAniSkipAnchor() = runBlocking {
+        val marks = listOf(op.copy(name = "Опенинг AniSkip"))
+        val scenes = IncluderSync.scenes(380_000, 1440_000, marks)
+        val music = scene(60)
+        val silence = FloatArray(music.size)
+        val match = IncluderSync.findMatch(scenes, { _, _ -> }, { _, _ -> fail() }) { start, _ ->
+            if (start == 116_000L) music else silence
+        }
+        assertNull(match)
+    }
+
+    @Test fun rejectsRepeatedMissingOrEditedMusicAndAClippedPeakAsTheOnlyEvidence() = runBlocking {
+        val anchor = IncluderSync.scenes(380_000, 1440_000, emptyList(), listOf(op)).first()
+        val music = scene(62)
+        val beat = FloatArray(music.size) { music[it % 8000] }
+        val cut = FloatArray(music.size) { i -> music[if (i < music.size * 2 / 3) i else i - 400 * 16] }
+        val partial = music.copyOf().apply { fill(0f, size * 2 / 3) }
+        for ((a, b) in listOf(beat to beat, music to scene(63), music to cut, music to partial,
+            music to shifted(music, 8000))) {
+            val match = IncluderSync.findMatch(listOf(anchor), { _, _ -> }, { _, _ -> fail() }) { _, dub ->
+                if (dub) b else a
+            }
+            assertNull(match)
+        }
+    }
+
+    @Test fun missingOpeningFallsBackToTwoIndependentMatchingScenes() = runBlocking {
+        val scenes = IncluderSync.scenes(380_000, 1440_000, emptyList(), listOf(op))
+        val current = scene(80)
+        val later = scene(82)
+        suspend fun tryFallback(agrees: Boolean): IncluderSync.Match? =
+            IncluderSync.findMatch(scenes, { _, _ -> }, { _, _ -> fail() }) { start, dub ->
+                val now = start == scenes[1].startMs
+                val reference = if (now) current else later
+                when {
+                    start == 116_000L -> if (dub) scene(85) else scene(84)
+                    !dub -> reference
+                    else -> shifted(reference, if (now || agrees) -330 else 210)
+                }
+            }
+        assertEquals(-330L, tryFallback(true)?.offsetMs)
+        assertNull(tryFallback(false))
+    }
+
     @Test fun confirmsMusicInTwoScenesAndSkipsTheDubReadForSilence() = runBlocking {
         val marks = listOf(TimeStamp(1350.0, 1440.0, "ED", ChapterType.Ending),
             TimeStamp(80.0, 170.0, "OP", ChapterType.Opening))

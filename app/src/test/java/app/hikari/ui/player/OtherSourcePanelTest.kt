@@ -189,6 +189,25 @@ class OtherSourcePanelTest {
         assertTrue(searches.isEmpty())
     }
 
+    @Test fun aTorrentPictureShowsItsOwnMetadataAndKeepsTheOriginalAudio() {
+        val url = "hikari-torrent:release"
+        val torrent = external.copy(height = 1080,
+            video = Video(url, "1080p\n[Team] Долгое путешествие, серия 7\nСиды: 0 · Пиры: 7 · 1,5 ГБ", 1080))
+        // Two packages can reuse an opaque ID. Never leak another source's release into this row.
+        val local = state.copy(torrentMeta = mapOf(url to app.hikari.torrent.TorrentMeta(name = "Другая раздача")))
+        open(PlayerControl.Quality, ready.copy(options = listOf(torrent)), local)
+        tap(remote.name)
+        row("Долгое путешествие, серия 7")
+        compose.onNodeWithText("Другая раздача").assertDoesNotExist()
+        compose.onNodeWithText("Сиды: 0 · Пиры: 7", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("1,5 ГБ", useUnmergedTree = true).assertIsDisplayed()
+        tap("Долгое путешествие, серия 7")
+        val pair = requireNotNull(applied.single())
+        assertEquals(torrent, pair.picture)
+        assertTrue(pair.audio.original)
+        assertTrue(searches.isEmpty())
+    }
+
     @Test fun globalBestUsesHighestStreamRegardlessOfSourceOrder() {
         val extra = Video("https://a.example/7-dub.mp4", "Студия 2 1080p", 1080)
         val multi = state.copy(hosters = listOf(HosterItem("Видео", listOf(video, extra))))

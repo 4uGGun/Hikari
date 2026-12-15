@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hikari.player.VideoChoices
+import app.hikari.torrent.TorrentMeta
 import app.hikari.ui.components.DrawableIcon
 import app.hikari.ui.theme.corner
 import app.hikari.util.plural
@@ -153,9 +154,21 @@ internal fun OtherSourcePanel(
                     .thenByDescending { it == currentPicture }.thenByDescending { it == currentAudio })
                     .distinctBy { if (it.torrent) it else it.height }
                 items(shown) { choice ->
-                    val label = if (choice.torrent) choice.label else choice.host
-                    OptionRow(choice.quality, choice == currentPicture, { choose(choice) },
-                        subtitle = label.takeIf { it.isNotBlank() }, enabled = canChoose)
+                    if (choice.torrent) {
+                        val video = choice.video
+                        // Package IDs are local to a provider. The current source's cache cannot identify another's releases.
+                        val cached = if (choice.sourceId == state.sourceId) state.torrentMeta[video.videoUrl] else null
+                        val meta = remember(video.videoTitle, video.videoUrl, cached) {
+                            cached ?: TorrentMeta.parse(video.videoTitle, video.videoUrl)
+                        }
+                        TorrentOptionRow(
+                            meta = meta, fallbackTitle = choice.sourceName, selected = choice == currentPicture,
+                            pictureQuality = choice.quality, enabled = canChoose, onClick = { choose(choice) },
+                        )
+                    } else {
+                        OptionRow(choice.quality, choice == currentPicture, { choose(choice) },
+                            subtitle = choice.host.takeIf { it.isNotBlank() }, enabled = canChoose)
+                    }
                 }
                 if (shown.isEmpty()) item {
                     PanelHint(if (search.searching) "Ищем серию…" else selectedSource?.error ?: "Серия не найдена")

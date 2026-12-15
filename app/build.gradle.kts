@@ -71,8 +71,8 @@ android {
         applicationId = "app.hikari"
         minSdk = 26
         targetSdk = 36
-        versionCode = 52
-        versionName = "1.22.10"
+        versionCode = 53
+        versionName = "1.22.11"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         externalNativeBuild.cmake {
             arguments += listOf("-DWHISPER_VERSION=${libs.versions.whisper.get()}", "-DANDROID_STL=c++_static",
@@ -218,6 +218,8 @@ dependencies {
     implementation(libs.media3.exoplayer.dash)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.ui)
+    implementation(libs.media3.inspector.frame)
+    implementation(libs.media3.effect)
     implementation(libs.nextlib.media3ext)
 
     implementation(libs.room.runtime)

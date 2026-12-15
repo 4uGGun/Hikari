@@ -180,9 +180,11 @@ internal fun SourcePickerContent(
                     ) {
                         Text(
                             when {
-                                manual.running -> "Ищем… ${manual.done} из ${manual.sources.size}"
-                                manual.matched == 0 -> "Ничего не найдено"
-                                else -> "Результаты в ${plural(manual.matched, "источнике", "источниках", "источниках")}"
+                                manual.running -> "Ищем по названию: ${manual.done} из ${manual.sources.size}"
+                                manual.matched == 0 && manual.sources.any { it.error != null } ->
+                                    "Поиск по названию: не все источники ответили"
+                                manual.matched == 0 -> "По названию ничего не найдено"
+                                else -> "По названию: ${plural(manual.matched, "источник", "источника", "источников")}"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -325,6 +327,10 @@ internal data class WatchSearchUi(
         manualVisible && manual.started && query.isNotBlank() && query.trim() == manual.manualQuery
 }
 
+/** Do not flash the previous search's final count or empty state while the new check starts. */
+internal fun WatchMetaProgress.awaitingVoice(selected: String?): Boolean =
+    !selected.isNullOrBlank() && selected != voice && (voice == null || !sameVoice(voice, selected))
+
 /** UI state only: the chosen priority never changes the preferred source or player settings. */
 internal data class WatchOrderUi(
     val voice: String? = null,
@@ -341,21 +347,38 @@ internal data class WatchOrderUi(
 ) {
     val active: Boolean get() = voice != null || quality != null
 
+    // A late catalogue response can replace a source's label with another spelling of the same dub.
+    val displayVoice: String? get() = voice?.let { selected ->
+        if (selected in voices) selected else voices.firstOrNull { sameVoice(it, selected) } ?: selected
+    }
+
+    fun pickVoice(value: String?) {
+        if (value == voice || (value != null && voice != null && sameVoice(value, voice))) return
+        onChange(value, quality)
+    }
+
     fun filterStatus(auto: FinderState, confirmed: List<SourceOption>): VoiceFilterStatus? {
-        if (voice.isNullOrBlank()) return null
+        val label = displayVoice?.takeUnless { it.isBlank() } ?: return null
         return VoiceFilterStatus(
-            voice = voice,
+            voice = label,
             count = confirmed.distinctBy { it.sourceId }.size,
             progress = progress,
             checking = loading || !auto.started || auto.running || progress.completed < progress.total,
             sourceErrors = auto.sources.any { it.error != null },
+            titleSearch = when {
+                !auto.started -> "Подбираем источники…"
+                auto.running -> "Поиск тайтла: ${auto.done} из ${auto.sources.size}"
+                else -> null
+            },
         )
     }
 
     fun describe(option: SourceOption): String? {
         val sample = metadata[option.entryId] ?: return null
-        val voices = if (voice == null) sample.voices else sample.voices.filter { sameVoice(it, voice) }
-        if (voice != null && voices.isEmpty()) return null
+        val voices = if (voice == null) sample.voices else {
+            if (!sample.hasVoice(voice)) return null
+            sample.voices.filter { sameVoice(it, voice) }.ifEmpty { listOf(voice) }
+        }
         val heights = sample.heightsFor(voice).distinct().sortedDescending()
         return listOfNotNull(
             heights.takeIf { it.isNotEmpty() }?.joinToString(", ", limit = 3) { "${it}p" },
@@ -371,8 +394,17 @@ internal data class VoiceFilterStatus(
     val progress: WatchMetaProgress,
     val checking: Boolean,
     val sourceErrors: Boolean,
+    val titleSearch: String?,
 ) {
     val partial: Boolean get() = progress.incomplete > 0 || sourceErrors
+    val counter: String? get() = with(progress) {
+        when {
+            total == 0 -> null
+            checking && count > completed - incomplete -> "Завершено проверок: $completed из $total"
+            incomplete > 0 -> "Полностью проверено: ${completed - incomplete} из $total"
+            else -> "Проверено: $completed из $total"
+        }
+    }
     val title: String get() = when {
         checking && count == 0 -> "Ищем озвучку «$voice»…"
         checking -> "Нашли «$voice»: $count. Ищем дальше…"
@@ -410,11 +442,11 @@ internal fun VoiceFilterNotice(
                 LinearProgressIndicator(modifier = bar, color = Hikari.colors.accent)
             }
         }
-        if (progress.total > 0) {
-            Text(
-                "Проверено: ${progress.completed} из ${progress.total}",
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        status.titleSearch?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        status.counter?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (status.count > 0) {
             Text(
@@ -454,7 +486,7 @@ private fun WatchOrderControls(order: WatchOrderUi) {
                     Text("Сортировка", style = MaterialTheme.typography.titleSmall)
                     if (order.active && !order.expanded) {
                         Text(
-                            listOfNotNull(order.voice, order.quality?.let(::qualityName)).joinToString(" · "),
+                            listOfNotNull(order.displayVoice, order.quality?.let(::qualityName)).joinToString(" · "),
                             style = MaterialTheme.typography.labelMedium, color = Hikari.colors.accent,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
@@ -475,8 +507,8 @@ private fun WatchOrderControls(order: WatchOrderUi) {
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PriorityMenu(
-                    title = "Озвучка", choice = order.voice, choices = order.voices,
-                    label = { it }, onPick = { order.onChange(it, order.quality) },
+                    title = "Озвучка", choice = order.displayVoice, choices = order.voices,
+                    label = { it }, onPick = order::pickVoice,
                     modifier = Modifier.weight(1f), loading = order.loading || order.catalogLoading,
                     defaultLabel = "Все озвучки",
                 )

@@ -15,6 +15,7 @@ import app.hikari.data.toSAnime
 import app.hikari.data.toSEpisode
 import app.hikari.data.safeTitle
 import app.hikari.source.SourceManager
+import app.hikari.sources.HikariSource
 import app.hikari.ui.browse.languageEnabled
 import app.hikari.util.Diag
 import app.hikari.util.readableMessage
@@ -178,15 +179,16 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     internal val watchMetadataLoading = watchMetaLoadingFlow.asStateFlow()
     private val watchProgressFlow = MutableStateFlow(WatchMetaProgress())
     internal val watchMetadataProgress = watchProgressFlow.asStateFlow()
-    private data class WatchKey(val voice: String?, val episodes: List<String>, val seasons: List<String>, val error: String?)
+    private data class WatchKey(val episodes: List<String>, val season: String?, val error: String?)
     private class WatchRun(val key: WatchKey, var done: Boolean = false, var incomplete: Boolean = false)
     private var watchTargets = emptyList<SourceOption>()
     private val watchRuns = mutableMapOf<Long, WatchRun>()
     private val watchJobs = mutableMapOf<Long, Job>()
     private val watchEpisodeCache = mutableMapOf<Long, MutableMap<String, WatchMeta>>()
-    private val watchCacheSeasons = mutableMapOf<Long, List<String>>()
+    private val watchCacheSeasons = mutableMapOf<Long, String?>()
     private val watchSeasonCache = mutableMapOf<Pair<Long, String>, List<SEpisode>>()
-    private val watchMetaPermits = Semaphore(3)
+    private val watchProbeQueue = WatchProbeQueue()
+    private var watchVoice: String? = null
     private val catalogVoicesFlow = MutableStateFlow<List<String>>(emptyList())
     internal val catalogVoices = catalogVoicesFlow.asStateFlow()
     private val catalogVoicesLoadingFlow = MutableStateFlow(false)
@@ -214,6 +216,9 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     }
 
     internal fun loadWatchMetadata(options: List<SourceOption>, retry: Boolean = false, voice: String? = null) {
+        val wanted = voice?.takeUnless { it.isBlank() }
+        val voiceChanged = watchVoice != wanted && (watchVoice == null || wanted == null || !sameVoice(watchVoice.orEmpty(), wanted))
+        watchVoice = wanted
         val hiddenSources = c.settings.current.hiddenSources
         watchTargets = options.filterNot { it.sourceId.toString() in hiddenSources }.distinctBy { it.entryId }
         val active = watchTargets.mapTo(mutableSetOf()) { it.entryId }
@@ -225,98 +230,111 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
         val current = state.value
         val names = current.catalog?.let { CatalogMatcher.Names.of(it) }
             ?: CatalogMatcher.Names.ofTitle(current.anime?.title.orEmpty())
+        val keys = CatalogMatcher.keys(names)
         val target = (current.target ?: current.mergedTarget?.episode)?.episodeNumber?.takeIf { it >= 0f }
         for (option in watchTargets) {
             if (option.loading && option.episodes.isEmpty()) continue
             val id = option.entryId
             val seasons = if (option.seasons) optionSeasons[id].orEmpty() else emptyList()
-            val key = WatchKey(voice, option.episodes.map { it.url }, seasons.mapNotNull { it.safeUrl() }, option.error)
+            val season = seasons.filter { it.safeUrl() != null }.distinctBy { it.safeUrl() }.singleOrNull { candidate ->
+                candidate.safeTitle()?.let { CatalogMatcher.matches(it, keys) } == true
+            }
+            val key = WatchKey(option.episodes.map { it.url }, season?.safeUrl(), option.error)
             val previous = watchRuns[id]
-            if (previous?.key == key && !(retry && previous.done && previous.incomplete)) continue
+            // Switching voices reuses active probes and already checked episodes.
+            if (previous?.key == key && (!previous.done || (!voiceChanged && !(retry && previous.incomplete)))) continue
             val run = WatchRun(key)
             watchRuns[id] = run
             watchJobs.remove(id)?.cancel()
             val cache = watchEpisodeCache.getOrPut(id) { linkedMapOf() }
-            if (option.seasons) {
-                if (watchCacheSeasons.put(id, key.seasons) != key.seasons) cache.clear()
-            } else {
-                if (watchCacheSeasons.remove(id) != null) cache.clear()
-                cache.keys.retainAll(key.episodes.toSet())
+            val beforeSeason = watchCacheSeasons.put(id, key.season)
+            if (beforeSeason != key.season) {
+                cache.clear()
+                watchSeasonCache.keys.removeAll { it.first == id }
             }
+            if (!option.seasons) cache.keys.retainAll(key.episodes.toSet())
             publishWatchMeta(id, cache.values)
-            if (voice != null && cache.values.any { it.hasVoice(voice) }) {
+            if (wanted != null && cache.values.any { it.hasVoice(wanted) }) {
                 run.done = true
                 continue
             }
-            if (option.episodes.isEmpty() && (!option.seasons || seasons.isEmpty())) {
+            if (option.episodes.isEmpty() && season == null) {
                 run.done = true
                 run.incomplete = option.error != null || option.seasons
-                if (retry && run.incomplete) {
+                if (retry && run.incomplete && seasons.isEmpty()) {
                     viewModelScope.launch(Dispatchers.IO) { loadOption(id, force = true) }
                 }
                 continue
             }
             val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val answered = watchMetaPermits.withPermit {
-                        withTimeoutOrNull(24_000) {
-                            val source = c.sources.get(option.sourceId) ?: return@withTimeoutOrNull false
-                            val candidates = if (option.seasons) {
-                                val keys = CatalogMatcher.keys(names)
-                                val season = seasons.singleOrNull { candidate ->
-                                    candidate.safeTitle()?.let { CatalogMatcher.matches(it, keys) } == true
-                                } ?: return@withTimeoutOrNull false
-                                val seasonUrl = season.safeUrl() ?: return@withTimeoutOrNull false
-                                val seasonKey = id to seasonUrl
-                                watchSeasonCache[seasonKey] ?: withContext(Dispatchers.IO) {
-                                    source.getEpisodeList(season)
-                                }.also { watchSeasonCache[seasonKey] = it }
-                            } else {
-                                withContext(Dispatchers.Default) { option.episodes.sortedForWatching().map { it.toSEpisode() } }
+                    val source = c.sources.get(option.sourceId)
+                    if (source == null || (watchVoice != null && source is HikariSource && source.usesTorrents)) {
+                        // A torrent title describes the release, not its audio tracks. Don't scan a whole season for a guess.
+                        run.incomplete = true
+                        return@launch
+                    }
+                    val seasonUrl = key.season
+                    val candidates = if (season != null && seasonUrl != null) {
+                        val seasonKey = id to seasonUrl
+                        watchSeasonCache[seasonKey] ?: watchProbeQueue.probe(option.sourceId, 8_000) {
+                            withContext(Dispatchers.IO) { source.getEpisodeList(season) }
+                        }.value?.also { if (it.isNotEmpty()) watchSeasonCache[seasonKey] = it }
+                    } else {
+                        withContext(Dispatchers.Default) { option.episodes.sortedForWatching().map { it.toSEpisode() } }
+                    }
+                    if (candidates == null) { run.incomplete = true; return@launch }
+                    val ordered = candidates.filter { it.safeUrl() != null }.distinctBy { it.safeUrl() }
+                        .let { list ->
+                            if (target == null) list else list.sortedBy { episode ->
+                                episode.episode_number.takeIf { it >= 0 }?.let { kotlin.math.abs(it - target) }
+                                    ?: Float.MAX_VALUE
                             }
-                            val ordered = candidates.filter { it.safeUrl() != null }
-                                .distinctBy { it.safeUrl() }
-                                .let { list ->
-                                    if (target == null) list else list.sortedBy { episode ->
-                                        episode.episode_number.takeIf { it >= 0 }?.let { kotlin.math.abs(it - target) }
-                                            ?: Float.MAX_VALUE
+                        }
+                    val attempted = mutableSetOf<String>()
+                    var elapsed = 0L
+                    var failures = 0
+                    fun remember(url: String, result: WatchMeta, replace: Boolean) {
+                        val before = cache[url]
+                        cache[url] = if (!replace && before != null) listOf(before, result).mergedWatchMeta() else result
+                        publishWatchMeta(id, cache.values)
+                    }
+                    while (attempted.size < 8 && elapsed < 18_000 && failures < 2) {
+                        val selected = watchVoice
+                        if (selected != null && source is HikariSource && source.usesTorrents) break
+                        if (selected != null && cache.values.any { it.hasVoice(selected) }) break
+                        val needed = if (selected == null) ordered.take(1) else ordered
+                        val possible = needed.filter { episode ->
+                            val url = episode.safeUrl() ?: return@filter false
+                            url !in attempted && cache[url]?.complete != true
+                        }
+                        val episode = (if (retry) possible.firstOrNull { it.safeUrl()?.let(cache::containsKey) == false }
+                            ?: possible.firstOrNull() else possible.firstOrNull()) ?: break
+                        val url = episode.safeUrl() ?: break
+                        attempted += url
+                        val budget = (18_000 - elapsed).coerceIn(1_000, 9_000)
+                        val attempt = watchProbeQueue.probe(option.sourceId, budget) {
+                            val knownVoices = catalogVoicesFlow.value
+                            withContext(Dispatchers.IO) {
+                                inspectWatchMeta(source, episode, knownVoices, onPartial = { partial ->
+                                    withContext(Dispatchers.Main.immediate) {
+                                        if (watchRuns[id] === run) remember(url, partial, replace = false)
                                     }
-                                }
-                            val needed = if (voice == null) ordered.take(1) else ordered
-                            val unchecked = needed.filter { it.safeUrl()?.let(cache::get)?.complete != true }
-                                .let { list -> if (retry) list.sortedBy { it.safeUrl()?.let(cache::containsKey) == true } else list }
-                            for (episode in unchecked.take(if (voice == null) 1 else 8)) {
-                                val url = episode.safeUrl() ?: continue
-                                val knownVoices = catalogVoicesFlow.value + listOfNotNull(voice)
-                                val result = try {
-                                    withTimeoutOrNull(9_000) {
-                                        withContext(Dispatchers.IO) { inspectWatchMeta(source, episode, knownVoices) }
-                                    }
-                                } catch (_: TimeoutCancellationException) {
-                                    currentCoroutineContext().ensureActive()
-                                    null
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                if (watchRuns[id] !== run) return@withTimeoutOrNull false
-                                val before = cache[url]
-                                cache[url] = when {
-                                    result == null -> before ?: WatchMeta(complete = false)
-                                    before != null && !result.complete -> listOf(before, result).mergedWatchMeta()
-                                    else -> result
-                                }
-                                publishWatchMeta(id, cache.values)
-                                if (voice != null && cache[url]?.hasVoice(voice) == true) return@withTimeoutOrNull true
+                                })
                             }
-                            needed.all { it.safeUrl()?.let(cache::get)?.complete == true }
+                        }
+                        if (watchRuns[id] !== run) return@launch
+                        elapsed += attempt.elapsedMs
+                        val result = attempt.value
+                        if (result == null || !result.complete) failures++ else failures = 0
+                        if (result != null || cache[url] == null) {
+                            remember(url, result ?: WatchMeta(complete = false), replace = result?.complete == true)
                         }
                     }
-                    run.incomplete = answered != true
-                } catch (_: TimeoutCancellationException) {
-                    currentCoroutineContext().ensureActive()
-                    run.incomplete = true
+                    val selected = watchVoice
+                    val needed = if (selected == null) ordered.take(1) else ordered
+                    run.incomplete = (selected == null || cache.values.none { it.hasVoice(selected) }) &&
+                        (needed.isEmpty() || needed.any { it.safeUrl()?.let(cache::get)?.complete != true })
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -335,6 +353,19 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
         publishWatchProgress()
     }
 
+    private fun invalidateWatchMetadata() {
+        val pending = watchJobs.values.toList()
+        watchJobs.clear()
+        watchRuns.clear()
+        pending.forEach { it.cancel() }
+        watchEpisodeCache.clear()
+        watchCacheSeasons.clear()
+        watchSeasonCache.clear()
+        watchMetaFlow.value = emptyMap()
+        if (watchTargets.isNotEmpty()) loadWatchMetadata(watchTargets, voice = watchVoice)
+        else publishWatchProgress()
+    }
+
     private fun publishWatchMeta(id: Long, metadata: Collection<WatchMeta>) {
         watchMetaFlow.update { old ->
             if (metadata.isEmpty()) old - id else old + (id to metadata.mergedWatchMeta())
@@ -342,12 +373,15 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     }
 
     private fun publishWatchProgress() {
-        val tracked = watchTargets.map { watchRuns[it.entryId] }
+        val tracked = watchTargets.map { option ->
+            if (option.loading && option.episodes.isEmpty()) null else watchRuns[option.entryId]
+        }
         watchMetaLoadingFlow.value = watchJobs.isNotEmpty()
         watchProgressFlow.value = WatchMetaProgress(
             completed = tracked.count { it?.done == true },
             total = tracked.size,
             incomplete = tracked.count { it?.done == true && it.incomplete },
+            voice = watchVoice,
         )
     }
 
@@ -365,6 +399,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
     private val optionSeasons = ConcurrentHashMap<Long, List<SAnime>>()
     private val loadingOptions = ConcurrentHashMap.newKeySet<Long>()
     private val loadPermits = Semaphore(3)
+    @Volatile private var catalogueNamesPending = false
     private var autoLinkDone = false
     private val autoLinkLock = Mutex()
 
@@ -538,12 +573,27 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
                     if (manual) {
                         refreshedEntries.clear()
                         resolving.clear()
+                        withContext(Dispatchers.Main.immediate) { invalidateWatchMetadata() }
                     }
-                    // Names come from the catalogue, so the search starts right after it — while the
-                    // chosen source refreshes its episodes in parallel.
                     val search = viewModelScope.launch(Dispatchers.IO) {
-                        refreshCatalog(anime, manual)
-                        startSearch(force = manual)
+                        catalogueNamesPending = true
+                        try {
+                            val catalogue = launch { refreshCatalog(anime, manual) }
+                            // Give a fast catalogue its names, but never block the visible results behind it.
+                            val ready = withTimeoutOrNull(1_200) { catalogue.join(); true } ?: false
+                            if (ready) catalogueNamesPending = false
+                            startSearch(force = manual)
+                            if (!ready) {
+                                catalogue.join()
+                                val full = extra.value.catalog
+                                if (full != null) withContext(Dispatchers.Main.immediate) {
+                                    autoFinder.refine(CatalogMatcher.Names.of(full), full.id, full)
+                                }?.join()
+                            }
+                        } finally {
+                            catalogueNamesPending = false
+                        }
+                        maybeAutoLink()
                     }
                     val linked = anime.linkedAnimeId?.let { c.library.animeDao.get(it) }
                     try {
@@ -869,7 +919,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
      */
     private suspend fun maybeAutoLink() = autoLinkLock.withLock {
         val st = autoFinder.state.value
-        if (autoLinkDone || !st.started || st.manualQuery != null) return@withLock
+        if (autoLinkDone || catalogueNamesPending || !st.started || st.manualQuery != null) return@withLock
         val settings = c.settings.current
         if (settings.preferPinnedSource) {
             // A pinned source that found the title but has no episodes there is passed over; if none has them,

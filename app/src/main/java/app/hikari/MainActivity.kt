@@ -27,25 +27,26 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
+        val launchSplash = LaunchSplash(splash)
         // After a configuration change the same intent would be handled twice.
         if (savedInstanceState == null) handleIntent(intent)
         val crash = CrashHandler.consume(this)
         val settings = container.settings
         if (settings.isLoaded) {
-            showContent(crash)
+            showContent(crash, launchSplash)
         } else {
             // The settings file is still being read: the splash stays until the first frame has the user's look.
             var shown = false
             splash.setKeepOnScreenCondition { !shown }
             lifecycleScope.launch {
                 settings.awaitLoaded()
-                showContent(crash)
+                showContent(crash, launchSplash)
                 shown = true
             }
         }
     }
 
-    private fun showContent(crash: String?) {
+    private fun showContent(crash: String?, launchSplash: LaunchSplash) {
         // The first frame already has the user's roundness and card size (HikariTheme keeps them in step later).
         container.settings.current.let {
             HikariLook.cornerScale = it.theme.corners
@@ -69,6 +70,7 @@ class MainActivity : ComponentActivity() {
             }
             val link by deepLink.collectAsStateWithLifecycle()
             HikariTheme(settings) {
+                launchSplash.Apply(this@MainActivity, settings.amoled, settings.theme.motion)
                 HikariApp(
                     crashLog = crash,
                     deepLink = link,

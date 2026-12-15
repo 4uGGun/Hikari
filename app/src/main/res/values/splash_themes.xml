@@ -1,0 +1,95 @@
+<resources>
+    <!-- Android persists the style name for the next cold start. Keep these names stable. -->
+    <style name="Theme.Hikari.Splash.Sky" parent="Theme.Hikari.Splash" />
+    <style name="Theme.Hikari.Splash.Sky.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Sky.Light">
+        <item name="android:colorAccent">#2F64C8</item>
+        <item name="windowSplashScreenBackground">#F6F6F7</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Sakura" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#F5A9C4</item>
+        <item name="windowSplashScreenBackground">#1A1518</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Sakura.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Sakura.Light">
+        <item name="android:colorAccent">#B83A6A</item>
+        <item name="windowSplashScreenBackground">#F4F0F2</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Neon" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#6FF3FF</item>
+        <item name="windowSplashScreenBackground">#101A23</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Neon.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Neon.Light">
+        <item name="android:colorAccent">#00818F</item>
+        <item name="windowSplashScreenBackground">#ECF1F3</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Manga" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#FF5A4E</item>
+        <item name="windowSplashScreenBackground">#111111</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Manga.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Manga.Light">
+        <item name="android:colorAccent">#C8231A</item>
+        <item name="windowSplashScreenBackground">#F3EFE6</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Midnight" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#A5B8FF</item>
+        <item name="windowSplashScreenBackground">#1B2134</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Midnight.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Midnight.Light">
+        <item name="android:colorAccent">#3F51B5</item>
+        <item name="windowSplashScreenBackground">#EBECF3</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Sunset" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#FFB07C</item>
+        <item name="windowSplashScreenBackground">#1E1815</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Sunset.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Sunset.Light">
+        <item name="android:colorAccent">#BF4F14</item>
+        <item name="windowSplashScreenBackground">#F4EFEE</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Matcha" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#A9D8A0</item>
+        <item name="windowSplashScreenBackground">#161A17</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Matcha.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Matcha.Light">
+        <item name="android:colorAccent">#3E7C45</item>
+        <item name="windowSplashScreenBackground">#EBF0E6</item>
+    </style>
+
+    <style name="Theme.Hikari.Splash.Terminal" parent="Theme.Hikari.Splash">
+        <item name="android:colorAccent">#7CFF9B</item>
+        <item name="windowSplashScreenBackground">#050806</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Terminal.Black">
+        <item name="windowSplashScreenBackground">@android:color/black</item>
+    </style>
+    <style name="Theme.Hikari.Splash.Terminal.Light">
+        <item name="android:colorAccent">#0E7A34</item>
+        <item name="windowSplashScreenBackground">#F6F6F7</item>
+    </style>
+</resources>

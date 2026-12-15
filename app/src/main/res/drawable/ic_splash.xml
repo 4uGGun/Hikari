@@ -1,19 +1,12 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="M54,54m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0">
-        <aapt:attr name="android:fillColor">
-            <gradient android:type="linear" android:startX="24" android:startY="24"
-                android:endX="84" android:endY="84">
-                <item android:offset="0" android:color="#FFFF5C8A" />
-                <item android:offset="1" android:color="#FF6D3AED" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <path android:fillColor="#FFFFFFFF" android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="5" android:strokeLineJoin="round"
-        android:pathData="M48,43 L65,54 L48,65 Z" />
-    <path android:fillColor="#FFFFFFFF"
-        android:pathData="M68,32 Q69,37.5 74.5,38.5 Q69,39.5 68,45 Q67,39.5 61.5,38.5 Q67,37.5 68,32 Z" />
+    android:width="288dp" android:height="288dp"
+    android:viewportWidth="1152" android:viewportHeight="1152"
+    android:tint="?android:attr/colorAccent">
+    <!-- Centre the original 547 × 505 artwork inside the circular splash mask. -->
+    <group android:translateX="302.5" android:translateY="323.5">
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M188.375 388.316C178.944 453.364 120.262 504.614 55.2144 504.614H31.561L51.771 365.234C75.3666 359.233 99.4419 352.38 121.748 346.254C151.353 338.123 177.201 331.471 197.052 328.472L188.375 388.316ZM458.423 388.316C448.991 453.364 390.31 504.614 325.262 504.614H301.609L331.101 301.213C336.974 292.623 344.435 286.48 354.917 281.455C390.647 265.442 437.722 245.009 482.332 223.43L458.423 388.316ZM215.189 203.396C209.311 211.992 201.845 218.138 191.352 223.165C155.624 239.177 108.559 259.607 63.9575 281.183L87.8667 116.298C97.2986 51.25 155.98 0.000109129 221.028 0H244.682L215.189 203.396ZM494.518 139.381C470.923 145.382 446.849 152.233 424.544 158.359C394.938 166.491 369.089 173.141 349.237 176.141L357.915 116.298C367.347 51.2499 426.028 0 491.076 0H514.729L494.518 139.381Z" />
+        <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+            android:pathData="M263.289 137.981C269.86 122.212 276.43 122.212 283.001 137.981C292.857 189.231 304.684 205 340.164 203.029C387.472 199.086 470.26 169.519 537.279 155.721C547.792 154.407 549.106 157.035 541.222 163.606C484.058 197.115 401.27 232.596 344.107 258.221C302.712 277.932 294.828 313.413 283.001 366.634C276.43 382.403 269.86 382.403 263.289 366.634C253.434 315.384 241.607 299.615 206.126 301.586C158.818 305.529 76.0301 335.096 9.01097 348.894C-1.50183 350.208 -2.81593 347.58 5.06867 341.009C62.232 307.5 145.02 272.019 202.184 246.394C243.578 226.682 251.462 191.202 263.289 137.981Z" />
+    </group>
 </vector>

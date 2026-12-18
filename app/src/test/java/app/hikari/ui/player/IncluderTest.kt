@@ -208,6 +208,12 @@ class IncluderTest {
             main.idle()
             assertEquals(1.5f, audio.playbackParameters.speed)
             assertEquals(0f, audio.volume)
+            // Absolute offsets, not accumulated deltas. Even the first 50ms step must seek.
+            for (ms in listOf(-50L, 50L, 0L, -50L)) {
+                link.offsetMs = manualSyncValue(ms)
+                link.follow(true)
+                assertEquals(700L + ms, audio.currentPosition)
+            }
             link.offsetMs = -900
             link.follow(true)
             assertEquals(0L, audio.currentPosition)
@@ -231,7 +237,12 @@ class IncluderTest {
         }
     }
 
-    @Test fun offset4040UsesOneClockAndSurvivesForwardAndBackwardSeeks() {
+    @Test fun offset4040UsesOneClockAndSurvivesForwardAndBackwardSeeks() = checkMergedPcm(4040)
+
+    @Test fun firstManualStepAdvancesMergedPcmByFiftyMsAtEverySeek() =
+        checkMergedPcm(manualSyncValue(50))
+
+    private fun checkMergedPcm(offsetMs: Long) {
         // The sample value is its original time in ms, so the data and the shifted timestamps can be compared.
         val wav = ByteBuffer.allocate(44 + 12 * 16000).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray())
@@ -250,7 +261,7 @@ class IncluderTest {
         }
         fun source(name: String) = DefaultMediaSourceFactory(factory).createMediaSource(MediaItem.fromUri("memory://test/$name"))
         try {
-            player.setMediaSource(includerSource(source("sample.m3u8"), source("test.wav"), 4040), 200)
+            player.setMediaSource(includerSource(source("sample.m3u8"), source("test.wav"), offsetMs), 200)
             player.prepare()
             for (target in listOf(200L, 2600L, 700L)) {
                 val before = audio.samples
@@ -264,7 +275,7 @@ class IncluderTest {
                 assertEquals(Player.STATE_READY, player.playbackState)
                 assertEquals(target, player.currentPosition)
                 assertTrue(audio.samples > before)
-                assertEquals(4040L, audio.lastOffsetMs)
+                assertEquals(offsetMs, audio.lastOffsetMs)
             }
         } finally {
             player.release()
@@ -303,6 +314,32 @@ class IncluderTest {
         } finally {
             link.release()
             picture.release()
+        }
+    }
+
+    @Test fun delayedDubSeeksOnceWhenTheVideoPassesItsStartBetweenTicks() {
+        val context = ApplicationProvider.getApplicationContext<TestApp>()
+        val video = object : ForwardingPlayer(ExoPlayer.Builder(context).build()) {
+            var ms = 100L
+            override fun getCurrentPosition() = ms
+        }
+        val sound = object : ForwardingPlayer(ExoPlayer.Builder(context).build()) {
+            val seeks = mutableListOf<Long>()
+            override fun seekTo(positionMs: Long) { seeks += positionMs }
+        }
+        val link = IncluderAudio(video, sound, -900L)
+        try {
+            link.attach()
+            repeat(3) { link.follow() }
+            assertEquals(listOf(0L), sound.seeks)
+            video.ms = 982L // timer tick, not an explicit user seek
+            link.follow()
+            video.ms = 1_060L
+            repeat(3) { link.follow() }
+            assertEquals(listOf(0L, 82L), sound.seeks)
+        } finally {
+            link.release()
+            video.release()
         }
     }
 

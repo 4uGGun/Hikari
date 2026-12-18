@@ -3,12 +3,15 @@
 package app.hikari.ui.shorts
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
@@ -18,6 +21,12 @@ import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
+import app.hikari.ui.player.SyncProbeFailure
+import app.hikari.ui.player.SyncProbeIssue
+import app.hikari.ui.player.probeIssue
+import app.hikari.ui.player.sameProbeTrack
+import app.hikari.ui.player.selectedAudioFormat
+import app.hikari.ui.player.uniqueProbeTrack
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
@@ -43,10 +52,14 @@ internal class CaptionPcm(durationMs: Long, private val syncProbe: Boolean = fal
     private var sum = 0f
     private var frames = 0
     private var padding = 0
+    private var leadingPadding = 0
     private var interrupted = false
     val full get() = interrupted || size == pcm.size
-    // Keep the timestamps of real samples but never count inserted preroll as extra evidence.
-    fun samples() = pcm.copyOf(if (syncProbe) size - padding else size)
+    // Padding keeps requested time zero stable. Subtract it from evidence, not from the
+    // array length: truncating the tail removed real samples and kept the invented ones.
+    val actualSamples get() = size - padding
+    val discontinuity get() = interrupted
+    fun samples() = pcm.copyOf(if (syncProbe && actualSamples == 0) 0 else size)
 
     fun append(buffer: ByteBuffer, channels: Int, rate: Int, encoding: Int, positionUs: Long) {
         val frameBytes = channels * sampleBytes(encoding)
@@ -55,13 +68,22 @@ internal class CaptionPcm(durationMs: Long, private val syncProbe: Boolean = fal
         val first = positionUs.coerceIn(-86_400_000_000L, 86_400_000_000L) * 16 / 1000
         // Discard preroll. A jump to a different timestamp is not silence. Stop at the last
         // contiguous sample instead of filling the rest of the window with invented zeroes.
-        if (syncProbe && (full || first > size + 1_280 || (size > 0 && first < size - 1_280))) {
+        // The first complete codec packet may start late in a correctly clipped VOD.
+        // Keep its timestamp, not an earlier fictitious onset. Subsequent jumps stay stricter.
+        val forwardTolerance = if (size == 0) 4_000 else 1_280 // 250 ms initial, 80 ms thereafter.
+        if (syncProbe && (full || first > size + forwardTolerance || (size > 0 && first < size - 1_280))) {
             interrupted = true
             buffer.position(buffer.limit())
             return
         }
         if (first > size + 32) {
             val next = first.coerceAtMost(pcm.size.toLong()).toInt()
+            if (syncProbe && size > 0 && padding - leadingPadding + next - size > 1_280) {
+                interrupted = true // Do not fill a succession of holes with synthetic evidence.
+                buffer.position(buffer.limit())
+                return
+            }
+            if (size == 0) leadingPadding = next
             padding += next - size
             size = next
         }
@@ -154,11 +176,41 @@ private fun Timeline.matchesSyncWindow(startMs: Long): Boolean {
         window.positionInFirstPeriodUs == startMs * 1000
 }
 
+private class RetryProbeTrack(val selection: TrackSelectionOverride) : Exception()
+
 internal suspend fun captionAudio(
     context: Context, source: MediaSource, startMs: Long, durationMs: Long, preferred: Format? = null,
-    syncProbe: Boolean = false, wanted: () -> Boolean = { true },
+    syncProbe: Boolean = false, reportProbeIssues: Boolean = false, wanted: () -> Boolean = { true },
 ): FloatArray {
-    if (syncProbe && !wanted()) return FloatArray(0)
+    // At most one reselection. Never mix PCM from different tracks or reset the I/O/time budget:
+    // both attempts reuse the caller's bounded MediaSource and a single absolute deadline.
+    val deadline = if (syncProbe) SystemClock.elapsedRealtime() + 4_000L else 0L
+    var exact: TrackSelectionOverride? = null
+    while (true) {
+        try {
+            return decodeCaptionAudio(context, source, startMs, durationMs, preferred, syncProbe,
+                reportProbeIssues, wanted, deadline, exact)
+        } catch (retry: RetryProbeTrack) {
+            currentCoroutineContext().ensureActive()
+            if (exact != null || !wanted() || SystemClock.elapsedRealtime() >= deadline) {
+                if (reportProbeIssues) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
+                return FloatArray(0)
+            }
+            exact = retry.selection
+        }
+    }
+}
+
+private suspend fun decodeCaptionAudio(
+    context: Context, source: MediaSource, startMs: Long, durationMs: Long, preferred: Format?,
+    syncProbe: Boolean, reportProbeIssues: Boolean, wanted: () -> Boolean,
+    deadline: Long, exact: TrackSelectionOverride?,
+): FloatArray {
+    fun unavailable(issue: SyncProbeIssue): FloatArray {
+        if (reportProbeIssues) throw SyncProbeFailure(issue)
+        return FloatArray(0)
+    }
+    if (syncProbe && !wanted()) return unavailable(SyncProbeIssue.SOURCE)
     val pcm = CaptionPcm(durationMs, syncProbe)
     val done = CompletableDeferred<Unit>()
     val renderers = RenderersFactory { handler, _, audio, _, _ ->
@@ -174,24 +226,52 @@ internal suspend fun captionAudio(
             setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(1_000, 2_000, 0, 0).build())
         }
     }.build()
+    var readFailure: SyncProbeIssue? = null
     try {
+        var failure: SyncProbeIssue? = null
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setPreferredAudioLanguage(preferred?.language ?: "ru")
             .apply {
                 preferred?.label?.let { setPreferredAudioLabels(it) }
-                if (syncProbe) setForceLowestBitrate(true)
+                // Lowest bitrate may select a different dub carrying the same language/label.
+                if (syncProbe && preferred == null) setForceLowestBitrate(true)
+                if (exact != null) setOverrideForType(exact)
             }.build()
+        fun checkTrack(tracks: Tracks): RetryProbeTrack? {
+            if (preferred == null || !syncProbe) return null
+            val candidate = tracks.uniqueProbeTrack(preferred)
+            if (candidate == null || !sameProbeTrack(preferred, tracks.selectedAudioFormat())) {
+                failure = SyncProbeIssue.TRACK_CHANGED
+                if (exact == null && candidate != null) return RetryProbeTrack(candidate)
+            }
+            return null
+        }
         player.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                if (syncProbe && preferred != null && tracks.selectedAudioFormat() != null) {
+                    val retry = checkTrack(tracks)
+                    if (retry != null) done.completeExceptionally(retry)
+                    else if (failure == SyncProbeIssue.TRACK_CHANGED) done.complete(Unit)
+                }
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED ||
-                    (syncProbe && playbackState == Player.STATE_READY &&
-                        !player.currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO))
-                ) done.complete(Unit)
+                if (syncProbe && playbackState == Player.STATE_READY &&
+                    !player.currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
+                    failure = SyncProbeIssue.NO_TRACK
+                    done.complete(Unit)
+                } else if (playbackState == Player.STATE_ENDED) done.complete(Unit)
             }
             override fun onPlayerError(error: PlaybackException) {
-                if (syncProbe && error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..
-                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
-                ) done.complete(Unit) else done.completeExceptionally(error)
+                if (syncProbe) {
+                    val fallback = when (error.errorCode) {
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> SyncProbeIssue.TIMEOUT
+                        PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> SyncProbeIssue.NOT_SEEKABLE
+                        in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> SyncProbeIssue.SOURCE
+                        else -> SyncProbeIssue.DECODE
+                    }
+                    failure = error.probeIssue(fallback)
+                    done.complete(Unit)
+                } else done.completeExceptionally(error)
             }
         })
         // A VOD playlist may declare EXT-X-START; sync must start at zero *within the clip*.
@@ -205,14 +285,25 @@ internal suspend fun captionAudio(
         }
         if (syncProbe) {
             // A local timeout can still leave useful contiguous PCM. Never mask parent cancellation.
-            withTimeoutOrNull(4_000L) { drain() }
+            val finished = withTimeoutOrNull((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)) { drain(); true } ?: false
             currentCoroutineContext().ensureActive()
-            if (!wanted() || !player.currentTimeline.matchesSyncWindow(startMs)) return FloatArray(0)
+            if (!wanted()) return unavailable(SyncProbeIssue.SOURCE)
+            readFailure = failure ?: if (!finished) SyncProbeIssue.TIMEOUT else null
+            // A partial window is useful only when its time origin and donor identity are verified.
+            if (!player.currentTimeline.matchesSyncWindow(startMs))
+                return unavailable(readFailure ?: SyncProbeIssue.NOT_SEEKABLE)
+            if (failure == SyncProbeIssue.NO_TRACK) return unavailable(SyncProbeIssue.NO_TRACK)
+            checkTrack(player.currentTracks)?.let { throw it }
+            if (failure == SyncProbeIssue.TRACK_CHANGED) return unavailable(readFailure ?: SyncProbeIssue.TRACK_CHANGED)
         } else {
             withTimeout(35_000) { drain() }
         }
     } finally {
         player.release()
+    }
+    // release() has joined the renderer: inspect length and copy PCM only after the sink is idle.
+    if (syncProbe && reportProbeIssues && pcm.actualSamples < 48_000) {
+        return unavailable(readFailure ?: if (pcm.discontinuity) SyncProbeIssue.NOT_SEEKABLE else SyncProbeIssue.SHORT)
     }
     return pcm.samples()
 }

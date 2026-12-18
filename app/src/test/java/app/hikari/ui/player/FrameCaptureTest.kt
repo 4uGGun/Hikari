@@ -205,4 +205,36 @@ class FrameCaptureTest {
         assertEquals(listOf(70_016L), frames.map { it.timeMs })
         assertEquals(5, calls)
     }
+
+    @Test fun publicReadReasonsDistinguishRangeBudgetAndTimeoutWithoutSourceDetails() = runTest {
+        val urlWithPrivateQuery = request.newBuilder().url("https://cdn.example/movie.mp4?token=redacted-me")
+            .header("Range", "bytes=9000000-").build()
+        FrameReadBudget().use { budget ->
+            val failure = assertThrows(SyncProbeFailure::class.java) {
+                budget.fake().newCall(urlWithPrivateQuery).execute().close()
+            }
+            assertEquals(SyncProbeIssue.SEEK_RANGE, failure.issue)
+            assertFalse(failure.toString().contains("redacted-me"))
+            assertNull(failure.cause)
+        }
+        val budget = assertThrows(SyncProbeFailure::class.java) { SyncReadLimit(0).open() }
+        assertEquals(SyncProbeIssue.BUDGET, budget.issue)
+        assertEquals(SyncProbeIssue.BUDGET, IOException("do not display", budget).probeIssue(SyncProbeIssue.DECODE))
+        val failure = runCatching { collectSyncFrames(0, reportProbeIssues = true) { awaitCancellation() } }
+            .exceptionOrNull() as SyncProbeFailure
+        assertEquals(SyncProbeIssue.TIMEOUT, failure.issue)
+    }
+
+    @Test fun confirmedFramePrefixSurvivesALaterReadFailureAndParentCancellationEscapes() = runTest {
+        val result = collectSyncFrames(0, reportProbeIssues = true) { at ->
+            if (at >= 400) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
+            VideoFrame(at, ByteArray(32 * 32))
+        }
+        assertEquals(4, result.size)
+        val parent = withTimeoutOrNull(50L) {
+            collectSyncFrames(0, reportProbeIssues = true) { awaitCancellation() }
+            true
+        }
+        assertNull(parent)
+    }
 }

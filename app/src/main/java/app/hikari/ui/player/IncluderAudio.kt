@@ -42,13 +42,14 @@ internal class IncluderAudio(private val video: Player, val audio: Player, var o
             return
         }
         if (beyondEnd) return
-        // Explicit seeks and a changed offset are the only reasons to flush buffered audio.
-        // A slow network can otherwise cause a loop of seeking, buffering and falling behind.
+        // Explicit seeks/offset changes, plus one seek when crossing a delayed dub's start. The
+        // latter compensates for timer granularity without repeatedly flushing a buffering decoder.
+        val reposition = seek || (waitingForStart && target > 0)
         waitingForStart = false
-        if (seek) audio.seekTo(target)
+        if (reposition) audio.seekTo(target)
         val base = video.playbackParameters
         val error = target - audio.currentPosition
-        val correction = if (!seek && play && audio.isPlaying && abs(error) > 60) {
+        val correction = if (!reposition && play && audio.isPlaying && abs(error) > 60) {
             (error / 2500f).coerceIn(-0.08f, 0.08f)
         } else 0f
         val speed = base.speed * (1f + correction)

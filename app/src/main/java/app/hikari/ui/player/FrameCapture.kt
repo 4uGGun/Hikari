@@ -35,7 +35,6 @@ import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
-import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 internal const val SYNC_FRAME_WINDOW_MS = 4_000L
@@ -83,25 +82,30 @@ internal suspend fun captureSyncFrames(
     startMs: Long,
     torrentClient: OkHttpClient? = null,
     limit: SyncReadLimit = SyncReadLimit(),
+    reportProbeIssues: Boolean = false,
 ): List<VideoFrame> = withContext(Dispatchers.Main.immediate) {
-    if (startMs !in 0L..Long.MAX_VALUE / 1_000 - SYNC_FRAME_WINDOW_MS || limit.exhausted) {
-        return@withContext emptyList()
+    fun unavailable(issue: SyncProbeIssue): List<VideoFrame> {
+        if (reportProbeIssues) throw SyncProbeFailure(issue)
+        return emptyList()
     }
-    val url = stream.video.videoUrl.toHttpUrlOrNull() ?: return@withContext emptyList()
+    if (startMs !in 0L..Long.MAX_VALUE / 1_000 - SYNC_FRAME_WINDOW_MS)
+        return@withContext unavailable(SyncProbeIssue.NOT_SEEKABLE)
+    if (limit.exhausted) return@withContext unavailable(SyncProbeIssue.BUDGET)
+    val url = stream.video.videoUrl.toHttpUrlOrNull() ?: return@withContext unavailable(SyncProbeIssue.SOURCE)
     val mime = if (asHls) MimeTypes.APPLICATION_M3U8 else stream.mime ?: StreamProbe.guessMime(stream.video.videoUrl)
     if (mime?.startsWith("audio/", ignoreCase = true) == true ||
-        url.pathSegments.last().substringAfterLast('.').lowercase() in audioFiles ||
-        url.username.isNotEmpty() || url.password.isNotEmpty()
-    ) return@withContext emptyList()
+        url.pathSegments.last().substringAfterLast('.').lowercase() in audioFiles
+    ) return@withContext unavailable(SyncProbeIssue.NO_TRACK)
+    if (url.username.isNotEmpty() || url.password.isNotEmpty()) return@withContext unavailable(SyncProbeIssue.SOURCE)
     val torrent = stream.choice.torrent || stream.torrentHash != null
     val client = if (torrent) {
         val active = context.applicationContext.container.torrServer.status.value
         if (!isSyncTorrent(stream, url, active.base?.takeIf { active.running }, active.local)) {
-            return@withContext emptyList()
+            return@withContext unavailable(SyncProbeIssue.SOURCE)
         }
-        torrentClient ?: return@withContext emptyList()
+        torrentClient ?: return@withContext unavailable(SyncProbeIssue.SOURCE)
     } else {
-        if (!isSyncHttp(stream, url)) return@withContext emptyList()
+        if (!isSyncHttp(stream, url)) return@withContext unavailable(SyncProbeIssue.SOURCE)
         stream.client ?: defaultClient
     }
     try {
@@ -123,7 +127,7 @@ internal suspend fun captureSyncFrames(
                 .setEffects(listOf(scale))
                 .setSeekParameters(SeekParameters.EXACT)
                 .build().use { extractor ->
-                    collectSyncFrames(startMs) { position ->
+                    collectSyncFrames(startMs, reportProbeIssues) { position ->
                         val frame = extractor.getFrame(position - clip.originMs).awaitFrame()
                         val time = clip.absoluteTime(frame.presentationTimeMs) ?: return@collectSyncFrames null
                         frame.bitmap.luma()?.let { VideoFrame(time, it) }
@@ -132,8 +136,8 @@ internal suspend fun captureSyncFrames(
         }
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
-        emptyList()
+    } catch (e: Exception) {
+        unavailable(e.probeIssue(SyncProbeIssue.DECODE))
     }
 }
 
@@ -157,31 +161,44 @@ internal class FrameClip(startMs: Long) {
 }
 
 /** Real PTS only: a deduplicated seek or a non-seekable source cannot manufacture a sequence. */
-internal suspend fun collectSyncFrames(startMs: Long, decode: suspend (Long) -> VideoFrame?): List<VideoFrame> {
+internal suspend fun collectSyncFrames(
+    startMs: Long, reportProbeIssues: Boolean = false, decode: suspend (Long) -> VideoFrame?,
+): List<VideoFrame> {
     if (startMs < 0 || startMs > Long.MAX_VALUE - SYNC_FRAME_WINDOW_MS) return emptyList()
     val frames = mutableListOf<VideoFrame>()
     var badSeeks = 0
+    var issue = SyncProbeIssue.SHORT
     try {
-        withTimeoutOrNull(FRAME_TIMEOUT_MS) {
+        val finished = withTimeoutOrNull(FRAME_TIMEOUT_MS) {
             for (offset in 0L until SYNC_FRAME_WINDOW_MS step STEP_MS) {
                 currentCoroutineContext().ensureActive()
                 val target = startMs + offset
-                val frame = decode(target) ?: break
+                val frame = decode(target)
+                if (frame == null) {
+                    issue = SyncProbeIssue.NOT_SEEKABLE
+                    break
+                }
                 if (frame.timeMs >= 0 && frame.timeMs in target - STEP_MS..target + STEP_MS &&
                     frame.timeMs > (frames.lastOrNull()?.timeMs ?: -1L)
                 ) {
                     frames += frame
                     badSeeks = 0
                 } else if (++badSeeks >= 4 && frames.size < 2) {
+                    issue = SyncProbeIssue.NOT_SEEKABLE
                     break // This source keeps returning the first frame despite precise seeks.
                 }
             }
-        }
+            true
+        } ?: false
+        if (!finished) issue = SyncProbeIssue.TIMEOUT
     } catch (e: CancellationException) {
         currentCoroutineContext().ensureActive()
-    } catch (_: Exception) {
-        // A slow mirror or the byte limit can end a window early. The matcher checks its coverage.
+        issue = SyncProbeIssue.TIMEOUT
+    } catch (e: Exception) {
+        issue = e.probeIssue(SyncProbeIssue.DECODE)
     }
+    // Four observations are the minimum to attempt a visual match. Preserve useful partial reads.
+    if (reportProbeIssues && frames.size < 4) throw SyncProbeFailure(issue)
     return frames
 }
 
@@ -217,13 +234,13 @@ internal class SyncReadLimit(private var bytes: Long = 48L * 1024 * 1024) {
 
     @Synchronized
     fun open() {
-        if (bytes <= 0 || requests <= 0) throw IOException("Sync request limit")
+        if (bytes <= 0 || requests <= 0) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
         requests--
     }
 
     @Synchronized
     fun reserve(count: Long): Long {
-        if (bytes <= 0) throw IOException("Sync read limit")
+        if (bytes <= 0) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
         return minOf(bytes, count).also { bytes -= it }
     }
 
@@ -258,9 +275,8 @@ internal class FrameReadBudget(
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         synchronized(this) {
-            if (closed || remaining <= 0 || calls.size >= 48 || (only != null && request.url != only)) {
-                throw IOException("Sync read unavailable")
-            }
+            if (closed || (only != null && request.url != only)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
+            if (remaining <= 0 || calls.size >= 48) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
             limit.open()
             calls += chain.call()
         }
@@ -270,7 +286,7 @@ internal class FrameReadBudget(
             val first = response.header("Content-Range")?.substringAfter("bytes ", "")?.substringBefore('-')?.toLongOrNull()
             if (response.code != 206 || first != offset) {
                 response.close()
-                throw IOException("Sync seek unavailable")
+                throw SyncProbeFailure(SyncProbeIssue.SEEK_RANGE)
             }
         }
         val body = response.body
@@ -280,7 +296,8 @@ internal class FrameReadBudget(
                 if (byteCount == 0L) return 0L
                 if (body.contentLength() == received) return -1L
                 val reserved = synchronized(this@FrameReadBudget) {
-                    if (closed || remaining <= 0) throw IOException("Sync read limit")
+                    if (closed) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
+                    if (remaining <= 0) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
                     limit.reserve(minOf(remaining, byteCount)).also { remaining -= it }
                 }
                 var used = 0L

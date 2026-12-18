@@ -66,4 +66,32 @@ class SyncPcmTest {
         pcm.append(bytes, 1, 16_000, C.ENCODING_PCM_FLOAT, 0)
         assertArrayEquals(floatArrayOf(0.25f), pcm.samples(), 0f)
     }
+
+    @Test fun delayedFirstPacketPreservesTheLastSampleAndDoesNotInflateEvidence() {
+        val pcm = CaptionPcm(1_000, syncProbe = true)
+        val audio = mono(12_800, 8192)
+        audio.putShort(audio.limit() - 2, 24_576)
+        pcm.append(audio, 1, 16_000, C.ENCODING_PCM_16BIT, 200_000)
+        val result = pcm.samples()
+        assertEquals(16_000, result.size)
+        assertEquals(12_800, pcm.actualSamples)
+        assertTrue(result.take(3_200).all { it == 0f })
+        assertEquals(0.25f, result[3_200], 0f)
+        assertEquals(0.75f, result.last(), 0f)
+    }
+
+    @Test fun lateStartIsBoundedAndRepeatedShortGapsCannotInventEvidence() {
+        val late = CaptionPcm(2_000, syncProbe = true)
+        late.append(mono(1_600), 1, 16_000, C.ENCODING_PCM_16BIT, 300_000)
+        assertTrue(late.full)
+        assertEquals(0, late.actualSamples)
+
+        val holes = CaptionPcm(2_000, syncProbe = true)
+        holes.append(mono(1_600), 1, 16_000, C.ENCODING_PCM_16BIT, 0)
+        holes.append(mono(1_600), 1, 16_000, C.ENCODING_PCM_16BIT, 160_000)
+        holes.append(mono(1_600), 1, 16_000, C.ENCODING_PCM_16BIT, 320_000)
+        assertTrue(holes.discontinuity)
+        assertEquals(3_200, holes.actualSamples)
+        assertEquals(4_160, holes.samples().size)
+    }
 }

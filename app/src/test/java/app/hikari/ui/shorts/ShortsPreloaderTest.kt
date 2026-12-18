@@ -4,6 +4,9 @@ package app.hikari.ui.shorts
 
 import android.os.Looper
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.datasource.ByteArrayDataSource
@@ -15,6 +18,10 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.hikari.TestApp
+import app.hikari.ui.player.SyncProbeFailure
+import app.hikari.ui.player.SyncProbeIssue
+import app.hikari.ui.player.sameProbeTrack
+import app.hikari.ui.player.uniqueProbeTrack
 import app.hikari.player.ShortsEpisode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +117,37 @@ class ShortsPreloaderTest {
         val onset = samples.indexOfFirst { it == 0.5f }
         assertTrue("onset = $onset", onset in 63_968..64_032)
         assertTrue(read(3_999).isEmpty())
+    }
+
+    @Test fun wrongClipAndMissingSelectedTrackHaveDifferentSanitizedReasons() {
+        fun read(declaredStart: Long, preferred: Format?): SyncProbeIssue? {
+            val clip = ClippingMediaSource.Builder(stream(1)).setStartPositionMs(4_000).setEndPositionMs(14_000).build()
+            val task = CoroutineScope(Dispatchers.Main.immediate).async {
+                try {
+                    captionAudio(context, clip, declaredStart, 10_000, preferred,
+                        syncProbe = true, reportProbeIssues = true)
+                    null
+                } catch (e: SyncProbeFailure) { e.issue }
+            }
+            waitFor { task.isCompleted }
+            return runBlocking { task.await() }
+        }
+        assertEquals(SyncProbeIssue.NOT_SEEKABLE, read(3_999, null))
+        assertEquals(SyncProbeIssue.TRACK_CHANGED, read(4_000,
+            Format.Builder().setId("not-the-playing-track").setSampleMimeType("audio/mpeg").build()))
+    }
+
+    @Test fun sameNamedTracksNeedAUniqueSupportedIdentityOnTheProbe() {
+        val a = Format.Builder().setSampleMimeType("audio/mp4a-latm").setLanguage("ru").setLabel("Студия").setId("A").build()
+        val b = a.buildUpon().setId("B").build()
+        fun tracks(vararg formats: Format) = Tracks(listOf(Tracks.Group(
+            TrackGroup("probe", *formats), false, IntArray(formats.size) { C.FORMAT_HANDLED },
+            BooleanArray(formats.size) { it == 0 },
+        )))
+        assertFalse(sameProbeTrack(a, b))
+        assertFalse(sameProbeTrack(a, null))
+        assertEquals(listOf(1), tracks(a, b).uniqueProbeTrack(b)?.trackIndices)
+        assertEquals(null, tracks(a, b, b).uniqueProbeTrack(b))
     }
 
     @Test fun fullCaptionWindowDoesNotWaitForRealtimePlayback() {

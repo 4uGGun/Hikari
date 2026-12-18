@@ -64,7 +64,28 @@ class OtherSourcePanelTest {
     private val searches = mutableListOf<Boolean>()
     private val link = "Выбрать из другого источника"
 
+    private var canAdjust by mutableStateOf(true)
+    private var trackGeneration by mutableStateOf(11)
+    private var offset by mutableStateOf(0L)
+    private var manual by mutableStateOf(false)
+    private val offsets = mutableListOf<Triple<Int, Long, Int>>()
+    private val autoResets = mutableListOf<Pair<Int, Int>>()
+
     private val actions = object : PlayerActions {
+        override val canAdjustAudioSync get() = canAdjust
+        override val audioSyncTrackGeneration get() = trackGeneration
+        override val appliedAudioOffsetMs get() = offset
+        override val manualAudioSync get() = manual
+        override fun applyManualAudioOffset(token: Int, offsetMs: Long, trackGeneration: Int) {
+            offsets += Triple(token, offsetMs, trackGeneration)
+            offset = offsetMs
+            manual = true
+        }
+        override fun resetManualAudioOffset(token: Int, trackGeneration: Int) {
+            autoResets += token to trackGeneration
+            offset = 0L
+            manual = false
+        }
         override fun findIncluder(refresh: Boolean) { searches += refresh }
         override fun applyIncluder(pair: IncluderPair?) { applied += pair }
         override fun back() = Unit
@@ -218,6 +239,55 @@ class OtherSourcePanelTest {
         assertEquals(external, pair.picture)
         assertEquals(video, pair.audio.video)
         assertTrue(pair.best)
+    }
+
+    @Test fun manualSyncIsDraftOnlyUntilApplyThenCanReturnToAuto() {
+        open(PlayerControl.Dub, playback = playing(external, state.localChoices().single()), otherSource = false)
+        tap("Ручная подгонка")
+        tap("Раньше на 1 с")
+        tap("Позже на 50 мс")
+        row("После применения: на 950 мс раньше")
+        assertTrue(offsets.isEmpty())
+        tap("Применить сдвиг")
+        assertEquals(listOf(Triple(1, 950L, 11)), offsets)
+        row("Вручную · на 950 мс раньше")
+        tap("Вернуть автоподгонку")
+        assertEquals(listOf(1 to 11), autoResets)
+        row("Авто · без сдвига")
+    }
+
+    @Test fun manualSyncDiscardsTheOldTrackDraftEvenIfTheEpisodeAndOffsetAreUnchanged() {
+        open(PlayerControl.Quality, playback = playing(other, external), otherSource = false)
+        tap("Ручная подгонка")
+        tap("Позже на 1 с")
+        compose.runOnIdle { trackGeneration++ }
+        compose.onNodeWithText("Применить сдвиг").assertDoesNotExist()
+        tap("Ручная подгонка")
+        row("После применения: без сдвига")
+        assertTrue(offsets.isEmpty())
+        tap("Позже на 50 мс")
+        tap("Применить сдвиг")
+        assertEquals(listOf(Triple(1, -50L, 12)), offsets)
+    }
+
+    @Test fun canKeepZeroOffsetInManualModeWithoutAnAdjustment() {
+        open(PlayerControl.Dub, playback = playing(external, state.localChoices().single()), otherSource = false)
+        tap("Ручная подгонка")
+        tap("Применить сдвиг")
+        assertEquals(listOf(Triple(1, 0L, 11)), offsets)
+        row("Вручную · без сдвига")
+        tap("Ручная подгонка")
+        row("Применить сдвиг")
+        compose.onNodeWithText("Применить сдвиг").assertIsNotEnabled()
+    }
+
+    @Test fun nonSeekableManualSyncExplainsWhyItCannotApply() {
+        canAdjust = false
+        open(PlayerControl.Dub, playback = playing(external, state.localChoices().single()), otherSource = false)
+        tap("Ручная подгонка")
+        row("Подгонка доступна после загрузки на дорожках с перемоткой.")
+        compose.onNodeWithText("Применить сдвиг").assertDoesNotExist()
+        assertTrue(offsets.isEmpty())
     }
 
     @Test fun restoringAudioWithOriginalPictureResetsTheMix() {

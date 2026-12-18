@@ -105,8 +105,14 @@ class PlayerActivity : ComponentActivity() {
     private var current: Playback? = null
     private var separate by mutableStateOf<IncluderAudio?>(null)
     private var alignment: Job? = null
+    private var recheckAfterSeek: Job? = null
     private var transport: Job? = null
-    private var appliedOffsetMs = 0L
+    private var appliedOffsetMs by mutableStateOf(0L)
+    private var manualSync by mutableStateOf(false)
+    private var syncEditable by mutableStateOf(false)
+    private var syncGeneration by mutableStateOf(0)
+    private var activeSyncTrack: SyncTrackKey? = null
+    private var restoreSyncTrack: SyncTrackKey? = null
     private var aligning by mutableStateOf(false)
     private var alignmentStatus by mutableStateOf("")
 
@@ -244,6 +250,14 @@ class PlayerActivity : ComponentActivity() {
         override val syncing get() = aligning
         override val syncStatus get() = alignmentStatus
         override fun realign() { current?.let { alignAudio(it) } }
+        override val appliedAudioOffsetMs get() = appliedOffsetMs
+        override val manualAudioSync get() = manualSync
+        override val canAdjustAudioSync get() = syncEditable
+        override val audioSyncTrackGeneration get() = syncGeneration
+        override fun applyManualAudioOffset(token: Int, offsetMs: Long, trackGeneration: Int) =
+            changeManualSync(token, trackGeneration, offsetMs)
+        override fun resetManualAudioOffset(token: Int, trackGeneration: Int) =
+            changeManualSync(token, trackGeneration, null)
         override fun back() = finish()
         override fun next() {
             saveProgress()
@@ -333,13 +347,40 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private val listener = object : Player.Listener {
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            // Only a seek on the picture invalidates a probe of the scene the viewer left. Internal
+            // source/track transitions or seeks issued to the separate audio player never enter here.
+            if (!shouldReprobeAfterSeek(reason, oldPosition.mediaItemIndex == newPosition.mediaItemIndex,
+                oldPosition.positionMs != newPosition.positionMs, manualSync,
+                alignment?.isActive == true || recheckAfterSeek?.isActive == true)) return
+            val pb = current ?: return
+            stopAlignment()
+            val generation = syncGeneration
+            alignmentStatus = "Перемотка. Проверяем новую сцену…"
+            val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+                delay(500) // Coalesce a scrub gesture; never start multiple wide searches during dragging.
+                if (recheckAfterSeek !== coroutineContext[Job] || current?.token != pb.token ||
+                    !acceptsAutoSync(generation, syncGeneration, manualSync)) return@launch
+                recheckAfterSeek = null
+                refreshSyncControls() // A buffering decoder instead restarts once on READY.
+            }
+            recheckAfterSeek = job
+            job.start()
+        }
+
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_TIMELINE_CHANGED) ||
+                events.contains(Player.EVENT_TRACK_SELECTION_PARAMETERS_CHANGED) ||
+                events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)) refreshSyncControls()
+        }
+
         // MergingMediaSource changes group IDs. Reapply the selected track once, then allow manual changes.
         override fun onTracksChanged(tracks: Tracks) {
             if (separate != null) return
             val pb = current ?: return
             if (selectedAudioFor == pb.token) return
             val wanted = pb.selectAudioUrl?.takeIf { pb.mix?.audio?.choice?.original != false }
-            val selection = tracks.audioOverride(previousAudio, wanted) ?: return
+            val selection = tracks.syncOverride(restoreSyncTrack) ?: tracks.audioOverride(previousAudio, wanted) ?: return
             selectedAudioFor = pb.token
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
@@ -383,7 +424,6 @@ class PlayerActivity : ComponentActivity() {
                 if (pb != null) {
                     if (triedAsHls) vm.confirmHls(pb.token, audio = false)
                     vm.prepareSkipTimes(pb, player.duration)
-                    if (alignment == null && pb.mix != null && pb.mix.audio !== pb.mix.picture) alignAudio(pb)
                 }
                 if (shortsMode) {
                     prepareShortClipWhenReady()
@@ -487,15 +527,98 @@ class PlayerActivity : ComponentActivity() {
         Diag.e("Player", "Воспроизведение прервано (${error.errorCodeName})$where", error)
     }
 
-    private fun clearIncluder() {
+    private fun stopAlignment() {
+        syncGeneration++
+        recheckAfterSeek?.cancel()
+        recheckAfterSeek = null
         alignment?.cancel()
         alignment = null
-        alignmentStatus = ""
-        appliedOffsetMs = 0L
         aligning = false
+    }
+
+    private fun clearIncluder(keepSync: Boolean = false) {
+        stopAlignment()
+        syncEditable = false
+        if (!keepSync) {
+            activeSyncTrack = null
+            manualSync = false
+            appliedOffsetMs = 0L
+            alignmentStatus = ""
+        }
+        restoreSyncTrack = if (keepSync) activeSyncTrack else null
         transport?.cancel()
         separate?.release()
         separate = null
+    }
+
+    private fun syncTrackNow() = (separate?.audio ?: player).currentTracks.syncTrackKey()
+
+    private fun readyToEdit(pb: Playback): Boolean {
+        val mix = pb.mix ?: return false
+        val sound = separate?.audio ?: player
+        return mix.audio !== mix.picture && vm.state.value.playback?.token == pb.token &&
+            player.playbackState == Player.STATE_READY && sound.playbackState == Player.STATE_READY &&
+            player.isCurrentMediaItemSeekable && sound.isCurrentMediaItemSeekable &&
+            !player.isCurrentMediaItemLive && !sound.isCurrentMediaItemLive
+    }
+
+    private fun refreshSyncControls() {
+        val pb = current
+        val mix = pb?.mix
+        val sound = separate?.audio ?: player
+        val ready = pb != null && mix != null && mix.audio !== mix.picture &&
+            vm.state.value.playback?.token == pb.token && player.playbackState == Player.STATE_READY &&
+            sound.playbackState == Player.STATE_READY
+        val track = if (ready) syncTrackNow() else null
+        syncEditable = pb != null && track != null && readyToEdit(pb)
+        if (!ready || pb == null || track == null) return
+        // An explicitly restored track may become selected one event *after* Media3 reports READY.
+        // Do not mistake the momentary default track for a user change during that handoff.
+        val restoring = restoreSyncTrack
+        if (restoring != null && track != restoring) {
+            val requested = sound.currentTracks.syncOverride(restoring)
+            if (requested != null && sound.trackSelectionParameters.overrides.values.any { it == requested }) {
+                syncEditable = false
+                return
+            }
+        }
+        restoreSyncTrack = null
+        val previous = activeSyncTrack
+        if (previous != track) {
+            activeSyncTrack = track
+            stopAlignment()
+            manualSync = false
+            alignmentStatus = ""
+            if (previous != null && appliedOffsetMs != 0L) {
+                // A new embedded track can have a different timeline even if its language and label match.
+                applyPlaybackOffset(pb, 0)
+                if (player.playbackState != Player.STATE_READY) return
+            }
+        }
+        if (!manualSync && alignment == null) alignAudio(pb)
+    }
+
+    // Only the explicit Apply/Auto actions reach playback; editing the panel's draft never flushes the buffer.
+    private fun changeManualSync(token: Int, generation: Int, value: Long?) {
+        val pb = current ?: return
+        if (!acceptsSyncEdit(token, pb.token, generation, syncGeneration, readyToEdit(pb)) ||
+            activeSyncTrack == null || syncTrackNow() != activeSyncTrack) return
+        stopAlignment()
+        manualSync = value != null
+        if (value != null) {
+            val shift = manualSyncValue(value)
+            alignmentStatus = when {
+                shift > 0L -> "Вручную: звук раньше на ${shift} мс"
+                shift < 0L -> "Вручную: звук позже на ${-shift} мс"
+                else -> "Вручную: без сдвига"
+            }
+            applyPlaybackOffset(pb, shift)
+        } else {
+            // No old correction survives an inconclusive re-measurement after a reset.
+            alignmentStatus = ""
+            applyPlaybackOffset(pb, 0L)
+            if (readyToEdit(pb)) alignAudio(pb)
+        }
     }
 
     private fun recoverMix(pb: Playback, reason: String) {
@@ -518,6 +641,8 @@ class PlayerActivity : ComponentActivity() {
         separate = link
         val a = mix.audio
         val v = mix.picture
+        val trackToRestore = activeSyncTrack
+        restoreSyncTrack = trackToRestore
         var retried = false
         var chosen = false
         fun openAudio() {
@@ -526,9 +651,14 @@ class PlayerActivity : ComponentActivity() {
             sound.prepare()
         }
         sound.addListener(object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (separate === link && (events.contains(Player.EVENT_TRACKS_CHANGED) ||
+                    events.contains(Player.EVENT_TIMELINE_CHANGED) || events.contains(Player.EVENT_TRACK_SELECTION_PARAMETERS_CHANGED) ||
+                    events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) refreshSyncControls()
+            }
             override fun onTracksChanged(tracks: Tracks) {
                 if (chosen || separate !== link) return
-                val selection = tracks.audioOverride(previousAudio, pb.selectAudioUrl?.takeIf { a.choice.original }) ?: return
+                val selection = tracks.syncOverride(trackToRestore) ?: tracks.audioOverride(previousAudio, pb.selectAudioUrl?.takeIf { a.choice.original }) ?: return
                 chosen = true
                 sound.trackSelectionParameters = sound.trackSelectionParameters.buildUpon().setOverrideForType(selection).build()
             }
@@ -566,13 +696,14 @@ class PlayerActivity : ComponentActivity() {
 
     private fun alignAudio(pb: Playback) {
         val mix = pb.mix ?: return
-        if (mix.audio === mix.picture || alignment?.isActive == true) return
+        if (manualSync || mix.audio === mix.picture || alignment?.isActive == true || recheckAfterSeek?.isActive == true) return
+        val generation = syncGeneration
         alignmentStatus = ""
         aligning = true
         // Set the owner before it runs. A cancelled measurement must not clear a newer one's indicator.
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                measureAlignment(pb)
+                measureAlignment(pb, generation)
             } finally {
                 if (alignment === coroutineContext[Job]) aligning = false
             }
@@ -581,7 +712,7 @@ class PlayerActivity : ComponentActivity() {
         job.start()
     }
 
-    private suspend fun measureAlignment(request: Playback) {
+    private suspend fun measureAlignment(request: Playback, generation: Int) {
         val started = SystemClock.elapsedRealtime()
         val length = player.duration
         val opening = PlayerSyncSchedule.opening { vm.syncOpening(request, length) }
@@ -592,7 +723,7 @@ class PlayerActivity : ComponentActivity() {
         val external = selected?.externalAudio?.url ?: pb.selectAudioUrl?.takeIf { mix.audio.choice.original && selected == null }
 
         fun wanted(): Boolean {
-            if (player.playbackState == Player.STATE_ENDED) return false
+            if (!acceptsAutoSync(generation, syncGeneration, manualSync) || player.playbackState == Player.STATE_ENDED) return false
             val now = vm.state.value.playback ?: return false
             return current?.token == pb.token && now.token == pb.token && now.episodeId == pb.episodeId &&
                 now.mix?.picture?.video === mix.picture.video && now.mix?.audio?.video === mix.audio.video &&
@@ -621,9 +752,10 @@ class PlayerActivity : ComponentActivity() {
         fun asHls(dub: Boolean) = if (dub) selected?.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
 
         suspend fun samples(start: Long, dub: Boolean): FloatArray {
-            if (limit.exhausted || !schedule.canRead(::wanted, ::buffering)) return FloatArray(0)
+            if (limit.exhausted) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
+            if (!schedule.canRead(::wanted, ::buffering)) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
             val stream = probeStream(dub)
-            val file = if (dub) stream.syncAudioInput(external) ?: return FloatArray(0) else stream.video
+            val file = if (dub) stream.syncAudioInput(external) ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK) else stream.video
             val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
             val hls = mime == null && asHls(dub) && (file === stream.video || selected?.externalAudio?.url == file.videoUrl)
             val from = schedule.audioStart(start)
@@ -632,7 +764,7 @@ class PlayerActivity : ComponentActivity() {
                 val clip = ClippingMediaSource.Builder(source)
                     .setStartPositionMs(from).setEndPositionMs(from + schedule.pcmMs).build()
                 return captionAudio(this@PlayerActivity, clip, from, schedule.pcmMs,
-                    preferred = selected?.takeIf { dub && external == null }, syncProbe = true, wanted = ::wanted)
+                    preferred = selected?.takeIf { dub && external == null }, syncProbe = true, wanted = ::wanted, reportProbeIssues = true)
             }
 
             val url = file.videoUrl.toHttpUrlOrNull()
@@ -641,32 +773,33 @@ class PlayerActivity : ComponentActivity() {
                 val local = uri.scheme == "content" || uri.scheme == "file"
                 val media = mime?.startsWith("video/") == true || mime?.startsWith("audio/") == true ||
                     uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() in syncAudioFiles
-                return if (local && media && stream.client == null) decode(null) else FloatArray(0)
+                return if (local && media && stream.client == null) decode(null) else throw SyncProbeFailure(SyncProbeIssue.SOURCE)
             }
             val client = if (stream.choice.torrent || stream.torrentHash != null) {
                 val active = applicationContext.container.torrServer.status.value
-                if (!active.running || !isSyncTorrent(stream, url, active.base, active.local)) return FloatArray(0)
+                if (!active.running || !isSyncTorrent(stream, url, active.base, active.local)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
                 vm.torrentStreamClient
             } else {
-                if (!isSyncHttp(stream, url)) return FloatArray(0)
+                if (!isSyncHttp(stream, url)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
                 stream.client ?: applicationContext.container.videoClient
             }
             return FrameReadBudget.forAudio(file.videoUrl, limit).use { decode(it.attach(client)) }
         }
 
         suspend fun frames(start: Long, dub: Boolean): List<VideoFrame> {
-            if (limit.exhausted || !schedule.canRead(::wanted, ::buffering)) return emptyList()
+            if (limit.exhausted) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
+            if (!schedule.canRead(::wanted, ::buffering)) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
             val stream = probeStream(dub)
             val torrent = if (TorrServerClient.streamTarget(stream.video.videoUrl) != null) vm.torrentStreamClient else null
             return captureSyncFrames(
                 this@PlayerActivity, stream, applicationContext.container.videoClient,
-                stream.mime == null && asHls(dub), schedule.frameStart(start), torrentClient = torrent, limit = limit,
+                stream.mime == null && asHls(dub), schedule.frameStart(start), torrentClient = torrent, limit = limit, reportProbeIssues = true,
             )
         }
 
         val result = alignHybrid(
             scenes, ::samples, frames = if (pb.canMeasureFrames(external)) ::frames else null,
-            wanted = ::wanted, progress = { alignmentStatus = it },
+            wanted = ::wanted, progress = { if (wanted()) alignmentStatus = it },
             budgetMs = PlayerSyncSchedule.BUDGET_MS - (SystemClock.elapsedRealtime() - started),
             parallelism = schedule.parallelism,
         )
@@ -674,8 +807,7 @@ class PlayerActivity : ComponentActivity() {
         if (!wanted() || player.playbackState == Player.STATE_ENDED) return
         val currentAudio = sound.currentTracks.selectedAudioFormat()
         if (currentAudio?.externalAudio?.url != selected?.externalAudio?.url ||
-            (selected != null && currentAudio != null &&
-                (selected.language != currentAudio.language || selected.label != currentAudio.label))
+            !sameProbeTrack(selected, currentAudio)
         ) {
             alignmentStatus = "Аудиодорожка изменилась. Подгоните озвучку заново."
             return
@@ -694,6 +826,11 @@ class PlayerActivity : ComponentActivity() {
         val value = if (shift == 0L) "Звук совпадает" else (if (shift > 0) "+" else "") + shift + " мс"
         alignmentStatus = result.status + " · " + value
         Diag.i("Player", "Синхронизация за $elapsed мс · " + alignmentStatus)
+        applyPlaybackOffset(pb, shift)
+    }
+
+    private fun applyPlaybackOffset(pb: Playback, shift: Long) {
+        val mix = pb.mix ?: return
         if (appliedOffsetMs == shift) return
         val position = player.currentPosition.coerceAtLeast(0)
         val play = player.playWhenReady
@@ -707,6 +844,7 @@ class PlayerActivity : ComponentActivity() {
         } else {
             previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
             selectedAudioFor = -1
+            restoreSyncTrack = activeSyncTrack
             player.setMediaSource(mergedSource(mix, triedAsHls), position)
             player.prepare()
             player.playWhenReady = play
@@ -730,16 +868,17 @@ class PlayerActivity : ComponentActivity() {
         previousAudio = if (old != null && old.episodeId == pb.episodeId && (old.mix != null || pb.mix != null) &&
             (old.mix?.audio?.video ?: old.video).videoUrl == (pb.mix?.audio?.video ?: pb.video).videoUrl &&
             old.selectAudioUrl == pb.selectAudioUrl) (separate?.audio ?: player).currentTracks.selectedAudioFormat() ?: previousAudio else null
-        val retry = old?.token == pb.token
+        val retry = old != null && old.token == pb.token && old.episodeId == pb.episodeId &&
+            old.mix?.picture?.video === pb.mix?.picture?.video && old.mix?.audio?.video === pb.mix?.audio?.video &&
+            old.selectAudioUrl == pb.selectAudioUrl
         val retrySeparate = retry && separate != null
-        val offset = if (retry) appliedOffsetMs else 0L
-        clearIncluder()
-        appliedOffsetMs = offset
+        clearIncluder(keepSync = retry)
+        selectedAudioFor = -1
         current = pb
         triedAsHls = asHls
         val mix = pb.mix
         if (retrySeparate && mix != null) {
-            startSeparate(pb, offset, pb.startPositionMs, pb.resumePlaying)
+            startSeparate(pb, appliedOffsetMs, pb.startPositionMs, pb.resumePlaying)
             return
         }
         var source = if (mix == null) {
@@ -1236,6 +1375,35 @@ internal fun Playback.withConfirmedHls(audio: Boolean): Playback {
     )
 }
 
+// Group ordinal is within the audio groups only: Media3 changes group IDs when moving between
+// merged and separate playback. Retain the selected index as two dubs may share a language and label.
+// This identity is in-memory only, never persisted or logged.
+private data class SyncTrackKey(val group: Int, val index: Int, val id: String?, val language: String?,
+    val label: String?, val roles: Int, val external: String?)
+private fun Format.syncTrack(group: Int, index: Int) =
+    SyncTrackKey(group, index, id, language, label, roleFlags, externalAudio?.url)
+private fun Tracks.syncTrackKey(): SyncTrackKey? {
+    for ((g, group) in groups.filter { it.type == C.TRACK_TYPE_AUDIO }.withIndex()) {
+        for (i in 0 until group.length) if (group.isTrackSelected(i)) return group.getTrackFormat(i).syncTrack(g, i)
+    }
+    return null
+}
+private fun Tracks.syncOverride(key: SyncTrackKey?): TrackSelectionOverride? {
+    key ?: return null
+    val group = groups.filter { it.type == C.TRACK_TYPE_AUDIO }.getOrNull(key.group) ?: return null
+    return if (key.index in 0 until group.length && group.isTrackSupported(key.index) &&
+        group.getTrackFormat(key.index).syncTrack(key.group, key.index) == key)
+        TrackSelectionOverride(group.mediaTrackGroup, key.index) else null
+}
+
+internal const val MANUAL_SYNC_LIMIT_MS = 120_000L
+internal fun manualSyncValue(offsetMs: Long) = offsetMs.coerceIn(-MANUAL_SYNC_LIMIT_MS, MANUAL_SYNC_LIMIT_MS)
+internal fun acceptsSyncEdit(expectedToken: Int, token: Int?, expectedGeneration: Int, generation: Int, ready: Boolean) =
+    ready && expectedToken == token && expectedGeneration == generation
+internal fun acceptsAutoSync(generation: Int, now: Int, manual: Boolean) = generation == now && !manual
+internal fun shouldReprobeAfterSeek(reason: Int, sameItem: Boolean, moved: Boolean, manual: Boolean, probing: Boolean) =
+    reason == Player.DISCONTINUITY_REASON_SEEK && sameItem && moved && !manual && probing
+
 internal fun Tracks.selectedAudioFormat(): Format? {
     val group = groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected } ?: return null
     return (0 until group.length).firstOrNull { group.isTrackSelected(it) }?.let(group::getTrackFormat)
@@ -1285,6 +1453,12 @@ interface PlayerActions {
     val syncing: Boolean get() = false
     val syncStatus: String get() = ""
     fun realign() {}
+    val appliedAudioOffsetMs: Long get() = 0L
+    val manualAudioSync: Boolean get() = false
+    val canAdjustAudioSync: Boolean get() = false
+    val audioSyncTrackGeneration: Int get() = 0
+    fun applyManualAudioOffset(token: Int, offsetMs: Long, trackGeneration: Int) {}
+    fun resetManualAudioOffset(token: Int, trackGeneration: Int) {}
     fun back()
     fun next()
     fun prev()

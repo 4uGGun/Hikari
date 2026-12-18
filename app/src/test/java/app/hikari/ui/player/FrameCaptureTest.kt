@@ -108,6 +108,8 @@ class FrameCaptureTest {
         assertEquals(23_900L, requested.last())
         assertEquals(38, frames.size)
         assertEquals(listOf(20_015L, 20_315L), frames.take(2).map { it.timeMs })
+        // Retain which verified requests supplied these PTS; do not hide the two missed seeks.
+        assertEquals(listOf(20_000L, 20_300L), frames.take(2).map { it.requestedTimeMs })
         assertTrue(collectSyncFrames(Long.MAX_VALUE) { error("Invalid window") }.isEmpty())
     }
 

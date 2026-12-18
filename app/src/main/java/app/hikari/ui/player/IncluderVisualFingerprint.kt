@@ -5,8 +5,13 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sqrt
 
-/** Presentation time on this release's own timeline; tightly packed, unsigned Y samples. */
-internal data class VideoFrame(val timeMs: Long, val luma: ByteArray, val width: Int = 32, val height: Int = 32)
+internal const val SYNC_FRAME_STEP_MS = 100L
+
+/** Actual presentation time and unsigned Y samples. The seek target is separate cadence evidence. */
+internal data class VideoFrame(
+    val timeMs: Long, val luma: ByteArray, val width: Int = 32, val height: Int = 32,
+    val requestedTimeMs: Long? = null,
+)
 
 /** A positive offset means the copy carrying the dub shows the same event later. */
 internal data class VisualMatch(
@@ -28,6 +33,9 @@ internal object IncluderVisualFingerprint {
     private const val BAND = 8
     private const val MIN_MATCHES = 4
     private const val MAX_FRAMES = 192
+    private const val MAX_FRAME_TIME_MS = 1_000_000_000_000L
+    private const val MIN_DENSE_CAPTURE_FRAMES = 8
+    private const val FRAME_QUANTIZATION_MS = 45L // Slightly more than one 23.976 fps frame.
     private val basis = Array(BAND) { k ->
         DoubleArray(SIZE) { x ->
             cos(PI * (x + 0.5) * k / SIZE) * if (k == 0) 1.0 / sqrt(2.0) else 1.0
@@ -108,15 +116,41 @@ internal object IncluderVisualFingerprint {
             prints.count { it.time + lag in (other.start - slack)..(other.end + slack) }
     }
 
+    /**
+     * A truncated, dense 100 ms capture can look slightly slower on the encoded frame grid
+     * (e.g. 104 ms at 24 fps). Use the known cadence only when every consecutive target was
+     * reached within one source frame. Missing seeks, accumulated drift and untagged samples
+     * keep their measured resolution. The matching votes still use the real PTS.
+     */
+    private fun isDenseCapture(frames: List<VideoFrame>): Boolean {
+        if (frames.size < MIN_DENSE_CAPTURE_FRAMES) return false
+        var previousTarget: Long? = null
+        var earliestError = 0L
+        var latestError = 0L
+        for (frame in frames) {
+            val target = frame.requestedTimeMs ?: return false
+            if (target !in 0L..MAX_FRAME_TIME_MS ||
+                previousTarget?.let { target - it != SYNC_FRAME_STEP_MS } == true
+            ) return false
+            val error = frame.timeMs - target
+            earliestError = minOf(earliestError, error)
+            latestError = maxOf(latestError, error)
+            if (latestError - earliestError > FRAME_QUANTIZATION_MS) return false
+            previousTarget = target
+        }
+        return true
+    }
+
     private fun sequence(frames: List<VideoFrame>): Sequence? {
         if (frames.size !in MIN_MATCHES..MAX_FRAMES) return null
         val ordered = frames.sortedBy { it.timeMs }.distinctBy { it.timeMs }
-        if (ordered.size < MIN_MATCHES || ordered.any { abs(it.timeMs.toDouble()) > 1e12 }) return null
+        if (ordered.size < MIN_MATCHES || ordered.any { it.timeMs !in -MAX_FRAME_TIME_MS..MAX_FRAME_TIME_MS }) return null
         // Average a short run of PTS before taking the median: 25 fps often alternates
         // 80 and 120 ms for a genuine 100 ms sampler. Preserve gaps from missed samples.
         val stride = minOf(10, ordered.size / 3)
         val spans = List(ordered.size - stride) { i -> ordered[i + stride].timeMs - ordered[i].timeMs }.sorted()
-        val step = (spans[spans.size / 2] + stride / 2) / stride
+        val measuredStep = (spans[spans.size / 2] + stride / 2) / stride
+        val step = if (measuredStep > SYNC_FRAME_STEP_MS && isDenseCapture(ordered)) SYNC_FRAME_STEP_MS else measuredStep
         val distinct = mutableListOf<Print>()
         for (frame in ordered) {
             val next = fingerprint(frame) ?: continue

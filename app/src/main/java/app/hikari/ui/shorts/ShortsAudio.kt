@@ -24,8 +24,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import app.hikari.ui.player.SyncProbeFailure
 import app.hikari.ui.player.SyncProbeIssue
 import app.hikari.ui.player.probeIssue
-import app.hikari.ui.player.sameProbeTrack
-import app.hikari.ui.player.selectedAudioFormat
+import app.hikari.ui.player.hasOnlyProbeTrackSelected
 import app.hikari.ui.player.uniqueProbeTrack
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
 import kotlinx.coroutines.CompletableDeferred
@@ -240,7 +239,7 @@ private suspend fun decodeCaptionAudio(
         fun checkTrack(tracks: Tracks): RetryProbeTrack? {
             if (preferred == null || !syncProbe) return null
             val candidate = tracks.uniqueProbeTrack(preferred)
-            if (candidate == null || !sameProbeTrack(preferred, tracks.selectedAudioFormat())) {
+            if (candidate == null || !tracks.hasOnlyProbeTrackSelected(candidate)) {
                 failure = SyncProbeIssue.TRACK_CHANGED
                 if (exact == null && candidate != null) return RetryProbeTrack(candidate)
             }
@@ -248,7 +247,7 @@ private suspend fun decodeCaptionAudio(
         }
         player.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
-                if (syncProbe && preferred != null && tracks.selectedAudioFormat() != null) {
+                if (syncProbe && preferred != null && tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
                     val retry = checkTrack(tracks)
                     if (retry != null) done.completeExceptionally(retry)
                     else if (failure == SyncProbeIssue.TRACK_CHANGED) done.complete(Unit)

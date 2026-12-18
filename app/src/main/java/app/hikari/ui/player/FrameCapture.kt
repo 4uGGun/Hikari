@@ -38,7 +38,7 @@ import okio.buffer
 import java.util.concurrent.TimeUnit
 
 internal const val SYNC_FRAME_WINDOW_MS = 4_000L
-private const val STEP_MS = 100L
+private const val STEP_MS = SYNC_FRAME_STEP_MS
 private const val FRAME_TIMEOUT_MS = 2_400L
 private const val SIDE = 32
 private val audioFiles = setOf("mka", "m4a", "aac", "mp3", "oga", "opus", "flac", "wav")
@@ -181,7 +181,7 @@ internal suspend fun collectSyncFrames(
                 if (frame.timeMs >= 0 && frame.timeMs in target - STEP_MS..target + STEP_MS &&
                     frame.timeMs > (frames.lastOrNull()?.timeMs ?: -1L)
                 ) {
-                    frames += frame
+                    frames += frame.copy(requestedTimeMs = target)
                     badSeeks = 0
                 } else if (++badSeeks >= 4 && frames.size < 2) {
                     issue = SyncProbeIssue.NOT_SEEKABLE

@@ -20,8 +20,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.time.TimeSource
 
 internal data class HybridResult(val decision: IncluderHybridSync.Decision, val status: String)
+
+private enum class ProbeStage(val label: String) {
+    PICTURE_AUDIO("звук видео"),
+    DONOR_AUDIO("озвучка"),
+    AUDIO_MATCH("сравнение звука"),
+    PICTURE_FRAMES("кадры видео"),
+    DONOR_FRAMES("кадры источника озвучки"),
+    FRAME_MATCH("сравнение кадров"),
+    AUDIO_PHASE("поиск по звуку"),
+    VIDEO_PHASE("поиск по кадрам"),
+}
+
+private const val WINDOW_TIMEOUT = "истёк лимит проверки фрагмента"
+private const val PHASE_TIMEOUT = "истёк лимит времени поиска"
 
 internal fun IncluderAudioFingerprint.Match.toObservation(sceneMs: Long) =
     Observation(Modality.AUDIO, sceneMs, offsetMs, confidence, coverage, margin, resolutionMs)
@@ -174,59 +189,68 @@ internal suspend fun alignHybrid(
     val width = parallelism.coerceIn(1, 2)
     val findings = Findings(targets)
     val audioBudget = if (frames == null) limit * 95 / 100 else limit * 62 / 100
-    val audioSlot = minOf(6_000L, audioBudget / if (width == 2) 2 else 3)
+    // Each pair reads two sources sequentially before comparison. The decoder already has its
+    // own per-source deadline. Allow time for both reads and reserve part of the audio phase
+    // for a second independent pair (or another batch if the first two run concurrently).
+    val pairedAudioSlot = minOf(9_000L, if (width == 2) audioBudget * 2 / 3 else audioBudget / 2)
+    val shiftedAudioSlot = minOf(6_000L, audioBudget / if (width == 2) 2 else 3)
 
-    val failures = linkedMapOf<String, String>()
-    fun note(dub: Boolean, reason: String, video: Boolean = false) {
-        val label = when {
-            video -> if (dub) "кадры источника озвучки" else "кадры видео"
-            dub -> "озвучка"
-            else -> "звук видео"
-        }
-        synchronized(failures) { failures.putIfAbsent(label, reason) }
+    val failures = linkedMapOf<ProbeStage, String>()
+    fun note(stage: ProbeStage, reason: String) {
+        synchronized(failures) { failures.putIfAbsent(stage, reason) }
     }
+
+    suspend fun <T> timedProbe(
+        timeoutMs: Long, first: ProbeStage, read: suspend ((ProbeStage) -> Unit) -> T,
+    ): T? {
+        var stage = first
+        return readWindow(timeoutMs, onTimeout = { note(stage, WINDOW_TIMEOUT) }) {
+            read { stage = it }
+        }
+    }
+
     fun withReasons(answer: HybridResult): HybridResult {
         if (answer.decision != IncluderHybridSync.Insufficient) return answer
         val detail = synchronized(failures) {
-            failures.entries.joinToString("; ") { (label, reason) -> "$label: $reason" }
+            failures.entries.joinToString("; ") { (stage, reason) -> "${stage.label}: $reason" }
         }
         return if (detail.isEmpty()) answer else answer.copy(status = "${answer.status}; $detail")
     }
 
     suspend fun readSamples(start: Long, dub: Boolean): FloatArray? {
         active()
+        val stage = if (dub) ProbeStage.DONOR_AUDIO else ProbeStage.PICTURE_AUDIO
         val data = try {
             samples(start, dub)
         } catch (e: SyncProbeFailure) {
-            note(dub, e.issue.label)
+            note(stage, e.issue.label)
             return null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            note(dub, SyncProbeIssue.DECODE.label)
+            note(stage, SyncProbeIssue.DECODE.label)
             return null
         }
         active()
         if (data.size < 48_000) {
-            note(dub, SyncProbeIssue.SHORT.label)
+            note(stage, SyncProbeIssue.SHORT.label)
             return null
         }
         if (data.none { abs(it) > 0.0001f }) {
-            note(dub, "тишина")
+            note(stage, "тишина")
             return null
         }
         return data
     }
 
-    suspend fun audio(scene: Scene): AudioWindow? {
-        var side = false
-        return readWindow(audioSlot, { note(side, SyncProbeIssue.TIMEOUT.label) }) {
-            val picture = readSamples(scene.startMs, false) ?: return@readWindow null
-            side = true
-            val donor = readSamples(scene.startMs, true) ?: return@readWindow null
+    suspend fun audio(scene: Scene): AudioWindow? =
+        timedProbe(pairedAudioSlot, ProbeStage.PICTURE_AUDIO) { stage ->
+            val picture = readSamples(scene.startMs, false) ?: return@timedProbe null
+            stage(ProbeStage.DONOR_AUDIO)
+            val donor = readSamples(scene.startMs, true) ?: return@timedProbe null
+            stage(ProbeStage.AUDIO_MATCH)
             compareAudio(scene, picture, donor, 0).copy(reference = picture, sharedMs = minOf(picture.size, donor.size) / 16L)
         }
-    }
 
     // Keep at most two short, non-overlapping story references. Never probe extra media just
     // because a source was unreadable, or to turn two copies of the theme into a consensus.
@@ -249,8 +273,9 @@ internal suspend fun alignHybrid(
         suspend fun shifted(scene: Scene, data: AudioWindow, delta: Long): AudioWindow? {
             if (delta == 0L || delta !in -18_000L..18_000L || scene.startMs + delta < 0L) return null
             val ref = data.reference ?: return null
-            return readWindow(audioSlot, { note(true, SyncProbeIssue.TIMEOUT.label) }) {
-                val donor = readSamples(scene.startMs + delta, true) ?: return@readWindow null
+            return timedProbe(shiftedAudioSlot, ProbeStage.DONOR_AUDIO) { stage ->
+                val donor = readSamples(scene.startMs + delta, true) ?: return@timedProbe null
+                stage(ProbeStage.AUDIO_MATCH)
                 compareAudio(scene, ref, donor, delta)
             }
         }
@@ -307,7 +332,9 @@ internal suspend fun alignHybrid(
             // and let any independent visual observation veto a proposed widened audio offset.
             if (!searched && stories.size == 2 && findings.result().decision == IncluderHybridSync.Insufficient) {
                 searched = true
-                withTimeoutOrNull(audioBudget / 2) { probeShifted() }
+                if (withTimeoutOrNull(audioBudget / 2) { probeShifted(); true } == null) {
+                    note(ProbeStage.AUDIO_PHASE, PHASE_TIMEOUT)
+                }
             }
             val current = findings.decision()
             if (current is IncluderHybridSync.Drift || (current == IncluderHybridSync.Conflict && next >= 3)) break
@@ -315,34 +342,42 @@ internal suspend fun alignHybrid(
         }
     }
 
-    suspend fun probeVideo(proven: Boolean) {
+    suspend fun probeVideo(proven: Boolean, remainingMs: Long) {
         val readFrames = frames ?: return
         suspend fun capture(start: Long, dub: Boolean): List<VideoFrame> = try {
             readFrames(start, dub)
         } catch (e: SyncProbeFailure) {
-            note(dub, e.issue.label, video = true)
+            note(if (dub) ProbeStage.DONOR_FRAMES else ProbeStage.PICTURE_FRAMES, e.issue.label)
             emptyList()
         }
         var checkedNewStory = false
         // Verify a different story scene where possible. Do not spend the full budget trying
         // every decoder again after an audio consensus, but never ignore a real visual veto.
         val visual = targets.sortedWith(compareBy<Scene> { it.opening }.thenBy { it.center in findings.checked }).take(3)
-        val visualBudget = if (proven) minOf(2_500L, limit / 6) else minOf(8_500L, limit / 3)
+        val visualBudget = if (proven) minOf(2_500L, limit / 6) else {
+            // Reserve two paired windows when time permits. Each can need two ~2.4 s captures
+            // and then a comparison. Reuse unused audio time, but keep headroom to return
+            // the combined decision before the unchanged overall deadline.
+            val headroom = minOf(100L, limit / 20)
+            minOf(10_400L, limit * 42 / 100, (remainingMs - headroom).coerceAtLeast(0L))
+        }
         val slot = if (proven) visualBudget else visualBudget / 2
-        withTimeoutOrNull(visualBudget) {
+        val completed = withTimeoutOrNull(visualBudget) {
             for ((i, scene) in visual.withIndex()) {
                 active()
                 progress("Кадры · " + (i + 1) + "/" + visual.size + " · " + scene.label + "…")
-                val signal = readWindow(slot) {
+                val signal = timedProbe(slot, ProbeStage.PICTURE_FRAMES) { stage ->
                     val picture = capture(scene.startMs, false)
                     active()
-                    if (picture.isEmpty()) return@readWindow null
+                    if (picture.isEmpty()) return@timedProbe null
                     // A hint moves only the capture window. The actual timestamps already include this lag.
                     val hint = findings.hint(scene)
                     val donorStart = if (abs(hint) >= 2_500L) (scene.startMs + hint).coerceAtLeast(0L) else scene.startMs
+                    stage(ProbeStage.DONOR_FRAMES)
                     val donor = capture(donorStart, true)
                     active()
-                    if (donor.isEmpty()) return@readWindow null
+                    if (donor.isEmpty()) return@timedProbe null
+                    stage(ProbeStage.FRAME_MATCH)
                     withContext(Dispatchers.Default) {
                         IncluderVisualFingerprint.match(picture, donor)?.toObservation(scene.center)
                     }
@@ -355,7 +390,9 @@ internal suspend fun alignHybrid(
                 }
                 if (findings.decision() is IncluderHybridSync.Offset && !proven) break
             }
+            true
         }
+        if (completed == null) note(ProbeStage.VIDEO_PHASE, PHASE_TIMEOUT)
         // Unsupported or slow video is not a veto. If only two audio windows were read, try a
         // bounded third story guard for an edit later in the episode. Timeout keeps the pair.
         if (proven && !checkedNewStory && next == 2 && findings.decision() is IncluderHybridSync.Offset) {
@@ -376,13 +413,17 @@ internal suspend fun alignHybrid(
             }
         }
     }
+    val started = TimeSource.Monotonic.markNow()
     try {
         withTimeoutOrNull(limit) {
-            withTimeoutOrNull(audioBudget) { probeAudio() }
+            if (withTimeoutOrNull(audioBudget) { probeAudio(); true } == null) {
+                note(ProbeStage.AUDIO_PHASE, PHASE_TIMEOUT)
+            }
             active()
             val preliminary = findings.decision()
             if (preliminary != IncluderHybridSync.Conflict && preliminary !is IncluderHybridSync.Drift) {
-                probeVideo(preliminary is IncluderHybridSync.Offset)
+                val remainingMs = limit - started.elapsedNow().inWholeMilliseconds
+                probeVideo(preliminary is IncluderHybridSync.Offset, remainingMs)
                 active()
             }
             withReasons(findings.result())

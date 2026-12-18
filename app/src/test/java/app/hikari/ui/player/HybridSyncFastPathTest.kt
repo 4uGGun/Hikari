@@ -14,6 +14,7 @@ import kotlin.random.Random
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -109,6 +110,72 @@ class HybridSyncFastPathTest {
         assertEquals(2, peak)
         assertEquals(0, running)
         assertTrue(cancelled)
+    }
+
+    @Test fun twoSlowButUsableSourcesStillConfirmAnOffsetWithEitherConcurrency() = runBlocking {
+        // Both readers finish within the decoder's own deadline. Their combined 6.3 s
+        // exceeded the old 5.17–6 s per-pair slot before the matching code could even run.
+        val targets = scenes.take(2)
+        val excerpts = targets.associate { it.startMs to listOf(sound(it.startMs, false), sound(it.startMs, true)) }
+        for (width in 1..2) {
+            var reading = 0
+            var peak = 0
+            val reads = mutableListOf<Pair<Long, Boolean>>()
+            val result = alignHybrid(targets, samples = { start, dub ->
+                reads += start to dub
+                reading++
+                peak = maxOf(peak, reading)
+                try {
+                    delay(3_150L)
+                    excerpts.getValue(start)[if (dub) 1 else 0]
+                } finally {
+                    reading--
+                }
+            }, frames = { _, _ -> emptyList() }, parallelism = width)
+            assertEquals("concurrency=$width, $result", Offset(430), result.decision)
+            assertEquals(targets.flatMap { listOf(it.startMs to false, it.startMs to true) }.toSet(), reads.toSet())
+            assertEquals(4, reads.size)
+            assertEquals(width, peak)
+            assertEquals(0, reading)
+        }
+    }
+
+    @Test fun timeoutDistinguishesTheDecoderFromTheWindowAndNamesTheActiveRead() = runTest {
+        val target = scenes.take(1)
+        val picture = sound(target[0].startMs, false)
+        val decoder = alignHybrid(target, samples = { _, dub ->
+            if (dub) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
+            picture
+        })
+        assertEquals(Insufficient, decoder.decision)
+        assertTrue(decoder.status, "озвучка: ${SyncProbeIssue.TIMEOUT.label}" in decoder.status)
+
+        for (stallOnDub in listOf(false, true)) {
+            val result = alignHybrid(target, samples = { _, dub ->
+                if (dub == stallOnDub) awaitCancellation()
+                picture
+            })
+            assertEquals(Insufficient, result.decision)
+            val side = if (stallOnDub) "озвучка" else "звук видео"
+            assertTrue(result.status, "$side: истёк лимит проверки фрагмента" in result.status)
+        }
+    }
+
+    @Test fun twoSlowFramePairsCanConfirmAnOffsetWhenAudioIsUnavailable() = runBlocking {
+        val targets = scenes.take(2)
+        val images = targets.associate { it.startMs to listOf(frames(it.startMs, false), frames(it.startMs, true)) }
+        val reads = mutableListOf<Pair<Long, Boolean>>()
+        val result = alignHybrid(targets, samples = { _, _ ->
+            throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
+        }, frames = { start, dub ->
+            reads += start to dub
+            // Both captures are valid; together they would exceed the old 4.166 s slot
+            // before a visual comparison could run.
+            delay(2_200L)
+            images.getValue(start)[if (dub) 1 else 0]
+        })
+        assertEquals(result.status, Offset(430), result.decision)
+        assertEquals(targets.flatMap { listOf(it.startMs to false, it.startMs to true) }, reads)
     }
 
     @Test fun slowOptionalFramesCannotEraseTwoIndependentAudioMatches() = runBlocking {

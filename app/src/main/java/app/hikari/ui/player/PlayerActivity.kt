@@ -374,13 +374,16 @@ class PlayerActivity : ComponentActivity() {
                 events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)) refreshSyncControls()
         }
 
-        // MergingMediaSource changes group IDs. Reapply the selected track once, then allow manual changes.
+        // Restore the exact donor once, then let Media3 handle later user selections.
         override fun onTracksChanged(tracks: Tracks) {
             if (separate != null) return
             val pb = current ?: return
             if (selectedAudioFor == pb.token) return
             val wanted = pb.selectAudioUrl?.takeIf { pb.mix?.audio?.choice?.original != false }
-            val selection = tracks.syncOverride(restoreSyncTrack) ?: tracks.audioOverride(previousAudio, wanted) ?: return
+            val restoring = restoreSyncTrack
+            val selection = if (restoring == null) tracks.audioOverride(previousAudio, wanted)
+                else pb.mix?.audio?.let { tracks.syncOverride(restoring, it.syncTrackLayout(merged = true)) }
+            selection ?: return
             selectedAudioFor = pb.token
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
@@ -551,7 +554,11 @@ class PlayerActivity : ComponentActivity() {
         separate = null
     }
 
-    private fun syncTrackNow() = (separate?.audio ?: player).currentTracks.syncTrackKey()
+    private fun syncTrackNow(): SyncTrackKey? {
+        val mix = current?.mix?.takeIf { it.audio !== it.picture } ?: return null
+        val link = separate
+        return (link?.audio ?: player).currentTracks.selectedSyncTrack(mix.audio.syncTrackLayout(merged = link == null))
+    }
 
     private fun readyToEdit(pb: Playback): Boolean {
         val mix = pb.mix ?: return false
@@ -571,12 +578,12 @@ class PlayerActivity : ComponentActivity() {
             sound.playbackState == Player.STATE_READY
         val track = if (ready) syncTrackNow() else null
         syncEditable = pb != null && track != null && readyToEdit(pb)
-        if (!ready || pb == null || track == null) return
+        if (!ready || pb == null || mix == null || track == null) return
         // An explicitly restored track may become selected one event *after* Media3 reports READY.
         // Do not mistake the momentary default track for a user change during that handoff.
         val restoring = restoreSyncTrack
         if (restoring != null && track != restoring) {
-            val requested = sound.currentTracks.syncOverride(restoring)
+            val requested = sound.currentTracks.syncOverride(restoring, mix.audio.syncTrackLayout(merged = separate == null))
             if (requested != null && sound.trackSelectionParameters.overrides.values.any { it == requested }) {
                 syncEditable = false
                 return
@@ -635,17 +642,19 @@ class PlayerActivity : ComponentActivity() {
     private fun startSeparate(pb: Playback, offset: Long, position: Long, play: Boolean) {
         val mix = pb.mix ?: return
         if (current?.token != pb.token || separate != null) return
+        val trackToRestore = activeSyncTrack ?: syncTrackNow()
         previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
         val sound = ExoPlayer.Builder(this, HikariRenderersFactory(this)).build()
         val link = IncluderAudio(player, sound, offset)
         separate = link
         val a = mix.audio
         val v = mix.picture
-        val trackToRestore = activeSyncTrack
+        val layout = a.syncTrackLayout(merged = false)
         restoreSyncTrack = trackToRestore
         var retried = false
         var chosen = false
         fun openAudio() {
+            chosen = false
             val source = mediaSource(a.video, a.headers, a.client, a.mime, retried, includeText = false)
             sound.setMediaSource(FilteringMediaSource(source, C.TRACK_TYPE_AUDIO), (player.currentPosition + link.offsetMs).coerceAtLeast(0))
             sound.prepare()
@@ -658,7 +667,9 @@ class PlayerActivity : ComponentActivity() {
             }
             override fun onTracksChanged(tracks: Tracks) {
                 if (chosen || separate !== link) return
-                val selection = tracks.syncOverride(trackToRestore) ?: tracks.audioOverride(previousAudio, pb.selectAudioUrl?.takeIf { a.choice.original }) ?: return
+                val selection = if (trackToRestore == null) tracks.audioOverride(previousAudio, pb.selectAudioUrl?.takeIf { a.choice.original })
+                    else tracks.syncOverride(trackToRestore, layout)
+                selection ?: return
                 chosen = true
                 sound.trackSelectionParameters = sound.trackSelectionParameters.buildUpon().setOverrideForType(selection).build()
             }
@@ -718,9 +729,10 @@ class PlayerActivity : ComponentActivity() {
         val opening = PlayerSyncSchedule.opening { vm.syncOpening(request, length) }
         val pb = vm.state.value.playback?.takeIf { it.token == request.token && it.episodeId == request.episodeId } ?: return
         val mix = pb.mix ?: return
-        val sound = separate?.audio ?: player
-        val selected = sound.currentTracks.selectedAudioFormat()
-        val external = selected?.externalAudio?.url ?: pb.selectAudioUrl?.takeIf { mix.audio.choice.original && selected == null }
+        val link = separate
+        val sound = link?.audio ?: player
+        val layout = mix.audio.syncTrackLayout(merged = link == null)
+        val selectedKey = sound.currentTracks.selectedSyncTrack(layout)
 
         fun wanted(): Boolean {
             if (!acceptsAutoSync(generation, syncGeneration, manualSync) || player.playbackState == Player.STATE_ENDED) return false
@@ -731,6 +743,13 @@ class PlayerActivity : ComponentActivity() {
         }
 
         if (!wanted()) return
+        val selected = selectedKey?.probeFormat((sound as? ExoPlayer)?.audioFormat)
+        if (selected == null) {
+            alignmentStatus = "Синхронизация не подтверждена: ${SyncProbeIssue.TRACK_CHANGED.label}. Сдвиг не изменён."
+            return
+        }
+        val markedAudio = selected.externalAudio
+        val external = markedAudio?.url
         val scenes = IncluderSync.syncScenes(player.currentPosition, length, mix.picture.video.timestamps, opening)
         val schedule = PlayerSyncSchedule(
             length, lowRam = getSystemService(ActivityManager::class.java)?.isLowRamDevice != false,
@@ -749,7 +768,7 @@ class PlayerActivity : ComponentActivity() {
             val confirmed = vm.state.value.playback?.takeIf { it.token == pb.token }?.mix ?: mix
             return if (dub) confirmed.audio else confirmed.picture
         }
-        fun asHls(dub: Boolean) = if (dub) selected?.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
+        fun asHls(dub: Boolean) = if (dub) selected.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
 
         suspend fun samples(start: Long, dub: Boolean): FloatArray {
             if (limit.exhausted) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
@@ -757,14 +776,15 @@ class PlayerActivity : ComponentActivity() {
             val stream = probeStream(dub)
             val file = if (dub) stream.syncAudioInput(external) ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK) else stream.video
             val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
-            val hls = mime == null && asHls(dub) && (file === stream.video || selected?.externalAudio?.url == file.videoUrl)
+            val hls = mime == null && asHls(dub) && (file === stream.video || external == file.videoUrl)
             val from = schedule.audioStart(start)
             suspend fun decode(client: okhttp3.OkHttpClient?): FloatArray {
-                val source = mediaSource(file, stream.headers, client, mime, hls, includeAudio = false, includeText = false)
+                val source = mediaSource(file, stream.headers, client, mime, hls, includeAudio = false, includeText = false,
+                    probeSidecar = markedAudio.takeIf { dub })
                 val clip = ClippingMediaSource.Builder(source)
                     .setStartPositionMs(from).setEndPositionMs(from + schedule.pcmMs).build()
                 return captionAudio(this@PlayerActivity, clip, from, schedule.pcmMs,
-                    preferred = selected?.takeIf { dub && external == null }, syncProbe = true, wanted = ::wanted, reportProbeIssues = true)
+                    preferred = selected.takeIf { dub }, syncProbe = true, wanted = ::wanted, reportProbeIssues = true)
             }
 
             val url = file.videoUrl.toHttpUrlOrNull()
@@ -805,10 +825,8 @@ class PlayerActivity : ComponentActivity() {
         )
         currentCoroutineContext().ensureActive()
         if (!wanted() || player.playbackState == Player.STATE_ENDED) return
-        val currentAudio = sound.currentTracks.selectedAudioFormat()
-        if (currentAudio?.externalAudio?.url != selected?.externalAudio?.url ||
-            !sameProbeTrack(selected, currentAudio)
-        ) {
+        val nowSelected = sound.currentTracks.selectedSyncTrack(layout)
+        if (nowSelected != selectedKey || !sameProbeTrack(selected, nowSelected?.probeFormat((sound as? ExoPlayer)?.audioFormat))) {
             alignmentStatus = "Аудиодорожка изменилась. Подгоните озвучку заново."
             return
         }
@@ -902,6 +920,7 @@ class PlayerActivity : ComponentActivity() {
     private fun mediaSource(
         video: eu.kanade.tachiyomi.animesource.model.Video, headers: Map<String, String>, restricted: okhttp3.OkHttpClient?,
         mime: String?, asHls: Boolean, includeAudio: Boolean = true, includeText: Boolean = true,
+        probeSidecar: ExternalAudio? = null,
     ): MediaSource {
         val client = restricted ?: if (TorrServerClient.streamTarget(video.videoUrl) != null) {
             vm.torrentStreamClient
@@ -918,9 +937,12 @@ class PlayerActivity : ComponentActivity() {
             .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else mime ?: guessMime(video.videoUrl))
             .setSubtitleConfigurations(subtitles)
             .build()
-        var source: MediaSource = if (!includeText && item.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8) {
+        var source: MediaSource = if (!includeText && probeSidecar == null && item.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8) {
             includerHlsAudio(dataSource, item)
         } else factory.createMediaSource(item)
+        // Mirror the playback marker without merging another source. A sidecar can itself
+        // contain several tracks; reading it by URL alone does not select the same rendition.
+        if (probeSidecar != null) return ExternalAudioSource(source, probeSidecar)
         if (includeAudio && video.audioTracks.isNotEmpty()) {
             // Every dub file carries its own name into the player (ExternalAudioSource), so «Аудиодорожка» tells
             // these tracks from the video's own ones and names them without reading how Media3 merged the sources.
@@ -1373,27 +1395,6 @@ internal fun Playback.withConfirmedHls(audio: Boolean): Playback {
             picture = if (pair.picture === stream) confirmed else pair.picture,
         ),
     )
-}
-
-// Group ordinal is within the audio groups only: Media3 changes group IDs when moving between
-// merged and separate playback. Retain the selected index as two dubs may share a language and label.
-// This identity is in-memory only, never persisted or logged.
-private data class SyncTrackKey(val group: Int, val index: Int, val id: String?, val language: String?,
-    val label: String?, val roles: Int, val external: String?)
-private fun Format.syncTrack(group: Int, index: Int) =
-    SyncTrackKey(group, index, id, language, label, roleFlags, externalAudio?.url)
-private fun Tracks.syncTrackKey(): SyncTrackKey? {
-    for ((g, group) in groups.filter { it.type == C.TRACK_TYPE_AUDIO }.withIndex()) {
-        for (i in 0 until group.length) if (group.isTrackSelected(i)) return group.getTrackFormat(i).syncTrack(g, i)
-    }
-    return null
-}
-private fun Tracks.syncOverride(key: SyncTrackKey?): TrackSelectionOverride? {
-    key ?: return null
-    val group = groups.filter { it.type == C.TRACK_TYPE_AUDIO }.getOrNull(key.group) ?: return null
-    return if (key.index in 0 until group.length && group.isTrackSupported(key.index) &&
-        group.getTrackFormat(key.index).syncTrack(key.group, key.index) == key)
-        TrackSelectionOverride(group.mediaTrackGroup, key.index) else null
 }
 
 internal const val MANUAL_SYNC_LIMIT_MS = 120_000L

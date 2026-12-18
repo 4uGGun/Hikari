@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Let testers distinguish the side-by-side APK from the official release in the launcher. -->
+    <string name="app_name" translatable="false">Hikari Sync Test</string>
+</resources>

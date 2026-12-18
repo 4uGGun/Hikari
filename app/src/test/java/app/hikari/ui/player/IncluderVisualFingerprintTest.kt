@@ -1,7 +1,9 @@
 package app.hikari.ui.player
 
 import kotlin.math.abs
+import kotlin.math.roundToLong
 import kotlin.random.Random
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -97,6 +99,45 @@ class IncluderVisualFingerprintTest {
         val match = requireNotNull(IncluderVisualFingerprint.match(picture, dub))
         assertEquals(360L, match.offsetMs)
         assertEquals(100L, match.resolutionMs)
+    }
+
+    @Test
+    fun shortDense24And25FpsCapturesConfirmBothOffsetSignsThroughHybridSync() = runTest {
+        val scenes = listOf(IncluderSync.Scene("first", 200_000L), IncluderSync.Scene("second", 300_000L))
+        for ((fps, length) in listOf(24 to 12, 25 to 10)) for (lag in listOf(-500L, 500L)) {
+            val result = alignHybrid(scenes, samples = { _, _ -> FloatArray(0) }, frames = { start, dub ->
+                val releaseLag = if (dub) lag else 0L
+                collectSyncFrames(start, reportProbeIssues = true) { target ->
+                    if (target - start >= length * SYNC_FRAME_STEP_MS) return@collectSyncFrames null
+                    // Both cuts share a quantized source sequence. Seeking them at the same target
+                    // spacing does not guarantee their returned PTS are 100 ms apart.
+                    val tick = ((target - start - releaseLag) * fps / 1_000.0).roundToLong()
+                    val time = start + releaseLag + (tick * 1_000.0 / fps).roundToLong()
+                    frame((start / 100L).toInt() + tick.toInt(), time)
+                }
+            })
+            assertEquals("$fps fps, $length frames, $lag ms", IncluderHybridSync.Offset(lag), result.decision)
+        }
+    }
+
+    @Test
+    fun seekTargetsCannotMakeSparseOrDriftingSamplesFrameAccurate() {
+        val source = List(12) { i ->
+            frame(i, 100L * i).copy(requestedTimeMs = 100L * i)
+        }
+        val sparse = source.filterIndexed { i, _ -> i % 2 == 0 }
+        val offGrid = source.mapIndexed { i, f -> f.copy(timeMs = f.timeMs + i * 8L) }
+        for (capture in listOf(sparse, offGrid)) {
+            val match = requireNotNull(IncluderVisualFingerprint.match(capture, capture))
+            assertTrue(match.resolutionMs > SYNC_FRAME_STEP_MS)
+            val observations = listOf(200_000L, 300_000L).map { scene ->
+                IncluderHybridSync.Observation(
+                    IncluderHybridSync.Modality.VIDEO, scene, match.offsetMs, match.confidence,
+                    match.coverage, match.margin, match.resolutionMs,
+                )
+            }
+            assertEquals(IncluderHybridSync.Insufficient, IncluderHybridSync.decide(observations))
+        }
     }
 
     /** Burnt-in text and a provider logo vary independently of the picture. */

@@ -10,7 +10,9 @@ import androidx.media3.common.Tracks
 import app.hikari.player.externalAudio
 
 /** The actual MediaSource graph, not a guess based on a numeric prefix in an extension's IDs. */
-internal data class SyncTrackLayout(val merged: Boolean, val sidecarUrls: List<String> = emptyList()) {
+internal data class SyncTrackLayout(
+    val merged: Boolean, val sidecarUrls: List<String> = emptyList(), val embeddedSubtitleMerge: Boolean = false,
+) {
     fun key(group: TrackGroup, indices: List<Int>): SyncTrackKey? {
         // includerSource puts the donor after the picture. The donor's own mediaSource puts
         // the embedded tracks first, then one child per sidecar when it has any.
@@ -19,7 +21,10 @@ internal data class SyncTrackLayout(val merged: Boolean, val sidecarUrls: List<S
         val inDonor = group.id.removePrefix(outer)
         val child = if (sidecarUrls.isEmpty()) 0 else inDonor.substringBefore(':').toIntOrNull() ?: return null
         if (child !in 0..sidecarUrls.size) return null
-        val prefix = outer + if (sidecarUrls.isEmpty()) "" else "$child:"
+        // DefaultMediaSourceFactory merges attached subtitles after the embedded AV source.
+        // They are not inside a sidecar, and the standalone audio probe intentionally omits them.
+        val prefix = outer + (if (sidecarUrls.isEmpty()) "" else "$child:") +
+            if (child == 0 && embeddedSubtitleMerge) "0:" else ""
         if (!group.id.startsWith(prefix)) return null
         val formats = indices.map { index ->
             val format = group.getFormat(index)

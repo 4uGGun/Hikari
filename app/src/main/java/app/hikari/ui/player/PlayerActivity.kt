@@ -104,6 +104,7 @@ class PlayerActivity : ComponentActivity() {
     private var preparedToken = -1
     private var current: Playback? = null
     private var separate by mutableStateOf<IncluderAudio?>(null)
+    private var nativeReference: NativeSyncReference? = null
     private var alignment: Job? = null
     private var recheckAfterSeek: Job? = null
     private var transport: Job? = null
@@ -541,6 +542,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun clearIncluder(keepSync: Boolean = false) {
         stopAlignment()
+        nativeReference = null
         syncEditable = false
         if (!keepSync) {
             activeSyncTrack = null
@@ -770,21 +772,26 @@ class PlayerActivity : ComponentActivity() {
         }
         fun asHls(dub: Boolean) = if (dub) selected.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
 
-        suspend fun samples(start: Long, dub: Boolean): FloatArray {
+        val picture = probeStream(false)
+        val native = nativeReference?.takeIf { it.matches(pb.episodeId, picture) }
+        val reference = picture.planSyncReference(external ?: mix.audio.video.videoUrl, native?.preferred,
+            if (triedAsHls) MimeTypes.APPLICATION_M3U8 else native?.mime)?.let(::SyncReferenceReader)
+
+        suspend fun readSamples(start: Long, dub: Boolean, stream: IncluderStream, input: SyncReferenceInput): FloatArray {
             if (limit.exhausted) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
             if (!schedule.canRead(::wanted, ::buffering)) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
-            val stream = probeStream(dub)
-            val file = if (dub) stream.syncAudioInput(external) ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK) else stream.video
-            val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
-            val hls = mime == null && asHls(dub) && (file === stream.video || external == file.videoUrl)
+            val file = input.video
+            val mime = if (input.sidecar == null) stream.mime ?: input.mime else input.mime
+            val hls = mime == null && (dub || input.sidecar == null) && asHls(dub)
             val from = schedule.audioStart(start)
             suspend fun decode(client: okhttp3.OkHttpClient?): FloatArray {
                 val source = mediaSource(file, stream.headers, client, mime, hls, includeAudio = false, includeText = false,
-                    probeSidecar = markedAudio.takeIf { dub })
+                    probeSidecar = input.sidecar, sniffHlsAudio = dub || input.sniffHlsAudio)
                 val clip = ClippingMediaSource.Builder(source)
                     .setStartPositionMs(from).setEndPositionMs(from + schedule.pcmMs).build()
                 return captionAudio(this@PlayerActivity, clip, from, schedule.pcmMs,
-                    preferred = selected.takeIf { dub }, syncProbe = true, wanted = ::wanted, reportProbeIssues = true)
+                    preferred = input.preferred, syncProbe = true, wanted = ::wanted, reportProbeIssues = true,
+                    requireUniqueAudio = input.requireUniqueAudio)
             }
 
             val url = file.videoUrl.toHttpUrlOrNull()
@@ -803,7 +810,27 @@ class PlayerActivity : ComponentActivity() {
                 if (!isSyncHttp(stream, url)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
                 stream.client ?: applicationContext.container.videoClient
             }
-            return FrameReadBudget.forAudio(file.videoUrl, limit).use { decode(it.attach(client)) }
+            // The unscoped extension client must not follow a new sidecar or its HLS
+            // subrequests to a different origin with the picture's request headers.
+            val probeClient = if (!dub && input.sidecar != null && stream.client == null) {
+                val origin = stream.video.videoUrl.toHttpUrlOrNull() ?: throw SyncProbeFailure(SyncProbeIssue.SOURCE)
+                client.newBuilder().followRedirects(false).followSslRedirects(false).addInterceptor { chain ->
+                    val target = chain.request().url
+                    if (target.scheme != origin.scheme || target.host != origin.host || target.port != origin.port)
+                        throw SyncProbeFailure(SyncProbeIssue.SOURCE)
+                    chain.proceed(chain.request())
+                }.build()
+            } else client
+            return FrameReadBudget.forAudio(file.videoUrl, limit).use { decode(it.attach(probeClient)) }
+        }
+
+        suspend fun samples(start: Long, dub: Boolean): FloatArray {
+            if (!dub) return reference?.read { readSamples(start, false, probeStream(false), it) }
+                ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
+            val stream = probeStream(true)
+            val file = stream.syncAudioInput(external) ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
+            val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
+            return readSamples(start, true, stream, SyncReferenceInput(file, mime, markedAudio, selected))
         }
 
         suspend fun frames(start: Long, dub: Boolean): List<VideoFrame> {
@@ -886,6 +913,14 @@ class PlayerActivity : ComponentActivity() {
         previousAudio = if (old != null && old.episodeId == pb.episodeId && (old.mix != null || pb.mix != null) &&
             (old.mix?.audio?.video ?: old.video).videoUrl == (pb.mix?.audio?.video ?: pb.video).videoUrl &&
             old.selectAudioUrl == pb.selectAudioUrl) (separate?.audio ?: player).currentTracks.selectedAudioFormat() ?: previousAudio else null
+        val nextPicture = pb.mix?.takeIf { it.audio !== it.picture }?.picture
+        val nextReference = nextPicture?.let { picture ->
+            val snapshot = if (old?.episodeId == pb.episodeId && separate == null && player.playbackState == Player.STATE_READY) {
+                old.nativeSyncReference(picture, player.currentMediaItem?.localConfiguration?.uri?.toString(),
+                    player.currentTracks, player.audioFormat, triedAsHls)
+            } else null
+            snapshot ?: nativeReference?.takeIf { it.matches(pb.episodeId, picture) }
+        }
         val retry = old != null && old.token == pb.token && old.episodeId == pb.episodeId &&
             old.mix?.picture?.video === pb.mix?.picture?.video && old.mix?.audio?.video === pb.mix?.audio?.video &&
             old.selectAudioUrl == pb.selectAudioUrl
@@ -893,7 +928,8 @@ class PlayerActivity : ComponentActivity() {
         clearIncluder(keepSync = retry)
         selectedAudioFor = -1
         current = pb
-        triedAsHls = asHls
+        nativeReference = nextReference
+        triedAsHls = asHls || (nextPicture?.mime == null && nextReference?.mime == MimeTypes.APPLICATION_M3U8)
         val mix = pb.mix
         if (retrySeparate && mix != null) {
             startSeparate(pb, appliedOffsetMs, pb.startPositionMs, pb.resumePlaying)
@@ -905,7 +941,7 @@ class PlayerActivity : ComponentActivity() {
             val stream = mix.picture
             mediaSource(stream.video, stream.headers, stream.client, stream.mime, asHls && stream.mime == null)
         } else {
-            mergedSource(mix, asHls)
+            mergedSource(mix, triedAsHls)
         }
         val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
         if (activeClip != null) source = ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
@@ -920,7 +956,7 @@ class PlayerActivity : ComponentActivity() {
     private fun mediaSource(
         video: eu.kanade.tachiyomi.animesource.model.Video, headers: Map<String, String>, restricted: okhttp3.OkHttpClient?,
         mime: String?, asHls: Boolean, includeAudio: Boolean = true, includeText: Boolean = true,
-        probeSidecar: ExternalAudio? = null,
+        probeSidecar: ExternalAudio? = null, sniffHlsAudio: Boolean = !includeText,
     ): MediaSource {
         val client = restricted ?: if (TorrServerClient.streamTarget(video.videoUrl) != null) {
             vm.torrentStreamClient
@@ -937,7 +973,7 @@ class PlayerActivity : ComponentActivity() {
             .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else mime ?: guessMime(video.videoUrl))
             .setSubtitleConfigurations(subtitles)
             .build()
-        var source: MediaSource = if (!includeText && probeSidecar == null && item.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8) {
+        var source: MediaSource = if (sniffHlsAudio && probeSidecar == null && item.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8) {
             includerHlsAudio(dataSource, item)
         } else factory.createMediaSource(item)
         // Mirror the playback marker without merging another source. A sidecar can itself

@@ -10,6 +10,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -175,11 +176,21 @@ private fun Timeline.matchesSyncWindow(startMs: Long): Boolean {
         window.positionInFirstPeriodUs == startMs * 1000
 }
 
+/** Only genuinely absent audio can justify retrying another carrier for the reference. */
+internal fun Tracks.probeAudioIssue(requireUnique: Boolean = false): SyncProbeIssue? {
+    if (!containsType(C.TRACK_TYPE_AUDIO)) return SyncProbeIssue.NO_TRACK
+    if (!isTypeSupported(C.TRACK_TYPE_AUDIO)) return SyncProbeIssue.DECODE
+    if (!requireUnique) return null
+    val group = groups.singleOrNull { it.type == C.TRACK_TYPE_AUDIO }
+    return if (group?.length == 1 && group.isTrackSelected(0)) null else SyncProbeIssue.TRACK_CHANGED
+}
+
 private class RetryProbeTrack(val selection: TrackSelectionOverride) : Exception()
 
 internal suspend fun captionAudio(
     context: Context, source: MediaSource, startMs: Long, durationMs: Long, preferred: Format? = null,
-    syncProbe: Boolean = false, reportProbeIssues: Boolean = false, wanted: () -> Boolean = { true },
+    syncProbe: Boolean = false, reportProbeIssues: Boolean = false, requireUniqueAudio: Boolean = false,
+    wanted: () -> Boolean = { true },
 ): FloatArray {
     // At most one reselection. Never mix PCM from different tracks or reset the I/O/time budget:
     // both attempts reuse the caller's bounded MediaSource and a single absolute deadline.
@@ -188,7 +199,7 @@ internal suspend fun captionAudio(
     while (true) {
         try {
             return decodeCaptionAudio(context, source, startMs, durationMs, preferred, syncProbe,
-                reportProbeIssues, wanted, deadline, exact)
+                reportProbeIssues, requireUniqueAudio, wanted, deadline, exact)
         } catch (retry: RetryProbeTrack) {
             currentCoroutineContext().ensureActive()
             if (exact != null || !wanted() || SystemClock.elapsedRealtime() >= deadline) {
@@ -202,7 +213,7 @@ internal suspend fun captionAudio(
 
 private suspend fun decodeCaptionAudio(
     context: Context, source: MediaSource, startMs: Long, durationMs: Long, preferred: Format?,
-    syncProbe: Boolean, reportProbeIssues: Boolean, wanted: () -> Boolean,
+    syncProbe: Boolean, reportProbeIssues: Boolean, requireUniqueAudio: Boolean, wanted: () -> Boolean,
     deadline: Long, exact: TrackSelectionOverride?,
 ): FloatArray {
     fun unavailable(issue: SyncProbeIssue): FloatArray {
@@ -228,6 +239,16 @@ private suspend fun decodeCaptionAudio(
     var readFailure: SyncProbeIssue? = null
     try {
         var failure: SyncProbeIssue? = null
+        var provenTrack: TrackGroup? = null
+        fun audioIssue(tracks: Tracks): SyncProbeIssue? {
+            tracks.probeAudioIssue(requireUniqueAudio)?.let { return it }
+            if (requireUniqueAudio) {
+                val group = tracks.groups.single { it.type == C.TRACK_TYPE_AUDIO }.mediaTrackGroup
+                if (provenTrack != null && provenTrack != group) return SyncProbeIssue.TRACK_CHANGED
+                provenTrack = group
+            }
+            return null
+        }
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setPreferredAudioLanguage(preferred?.language ?: "ru")
             .apply {
@@ -247,17 +268,26 @@ private suspend fun decodeCaptionAudio(
         }
         player.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
-                if (syncProbe && preferred != null && tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
+                if (!syncProbe || !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) return
+                if (requireUniqueAudio) {
+                    audioIssue(tracks)?.let {
+                        failure = it
+                        done.complete(Unit)
+                        return
+                    }
+                }
+                if (preferred != null) {
                     val retry = checkTrack(tracks)
                     if (retry != null) done.completeExceptionally(retry)
                     else if (failure == SyncProbeIssue.TRACK_CHANGED) done.complete(Unit)
                 }
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (syncProbe && playbackState == Player.STATE_READY &&
-                    !player.currentTracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
-                    failure = SyncProbeIssue.NO_TRACK
-                    done.complete(Unit)
+                if (syncProbe && playbackState == Player.STATE_READY) {
+                    audioIssue(player.currentTracks)?.let {
+                        failure = it
+                        done.complete(Unit)
+                    }
                 } else if (playbackState == Player.STATE_ENDED) done.complete(Unit)
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -289,9 +319,12 @@ private suspend fun decodeCaptionAudio(
             if (!wanted()) return unavailable(SyncProbeIssue.SOURCE)
             readFailure = failure ?: if (!finished) SyncProbeIssue.TIMEOUT else null
             // A partial window is useful only when its time origin and donor identity are verified.
-            if (!player.currentTimeline.matchesSyncWindow(startMs))
-                return unavailable(readFailure ?: SyncProbeIssue.NOT_SEEKABLE)
+            if (!player.currentTimeline.matchesSyncWindow(startMs)) {
+                // No-carrier fallback requires absence on a verified timeline, not a bad seek.
+                return unavailable(readFailure?.takeUnless { it == SyncProbeIssue.NO_TRACK } ?: SyncProbeIssue.NOT_SEEKABLE)
+            }
             if (failure == SyncProbeIssue.NO_TRACK) return unavailable(SyncProbeIssue.NO_TRACK)
+            if (requireUniqueAudio) audioIssue(player.currentTracks)?.let { return unavailable(readFailure ?: it) }
             checkTrack(player.currentTracks)?.let { throw it }
             if (failure == SyncProbeIssue.TRACK_CHANGED) return unavailable(readFailure ?: SyncProbeIssue.TRACK_CHANGED)
         } else {

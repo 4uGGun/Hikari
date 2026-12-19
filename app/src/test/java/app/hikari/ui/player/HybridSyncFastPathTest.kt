@@ -161,11 +161,33 @@ class HybridSyncFastPathTest {
         }
     }
 
+    @Test fun missingReferenceAudioAndFrameTimeoutReportBothReferenceFailures() = runTest {
+        val targets = scenes.take(2)
+        val audioReads = mutableListOf<Pair<Long, Boolean>>()
+        val frameReads = mutableListOf<Pair<Long, Boolean>>()
+        val result = alignHybrid(targets, samples = { start, dub ->
+            audioReads += start to dub
+            throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
+        }, frames = { start, dub ->
+            frameReads += start to dub
+            throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
+        })
+        assertEquals(Insufficient, result.decision)
+        assertTrue(result.status, result.status.startsWith("не удалось сопоставить фрагменты"))
+        assertTrue(result.status, "звук видео: ${SyncProbeIssue.NO_TRACK.label}" in result.status)
+        assertTrue(result.status, "кадры видео: ${SyncProbeIssue.TIMEOUT.label}" in result.status)
+        val referenceReads = targets.map { it.startMs to false }
+        assertEquals(referenceReads, audioReads)
+        assertEquals(referenceReads, frameReads)
+    }
+
     @Test fun twoSlowFramePairsCanConfirmAnOffsetWhenAudioIsUnavailable() = runBlocking {
         val targets = scenes.take(2)
         val images = targets.associate { it.startMs to listOf(frames(it.startMs, false), frames(it.startMs, true)) }
+        val audioReads = mutableListOf<Pair<Long, Boolean>>()
         val reads = mutableListOf<Pair<Long, Boolean>>()
-        val result = alignHybrid(targets, samples = { _, _ ->
+        val result = alignHybrid(targets, samples = { start, dub ->
+            audioReads += start to dub
             throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
         }, frames = { start, dub ->
             reads += start to dub
@@ -175,6 +197,7 @@ class HybridSyncFastPathTest {
             images.getValue(start)[if (dub) 1 else 0]
         })
         assertEquals(result.status, Offset(430), result.decision)
+        assertEquals(targets.map { it.startMs to false }, audioReads)
         assertEquals(targets.flatMap { listOf(it.startMs to false, it.startMs to true) }, reads)
     }
 

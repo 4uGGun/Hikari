@@ -127,6 +127,35 @@ class FrameCaptureTest {
         assertNull(cancelled)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun slowStartupRetainsVerifiedDensePrefixAndCancelsTheOutstandingSeekAtTheHardDeadline() = runTest {
+        val start = 90_000L
+        val beganAt = testScheduler.currentTime
+        val requests = mutableListOf<Long>()
+        val cancelled = mutableListOf<Long>()
+        val frames = collectSyncFrames(start, reportProbeIssues = true) { target ->
+            requests += target
+            var complete = false
+            try {
+                // A synthetic startup, then a slower decoder whose PTS round to the encoded grid.
+                delay(if (target == start) 700L else 150L)
+                val index = (target - start) / SYNC_FRAME_STEP_MS
+                val pts = target + if (index % 2 == 0L) 0L else 20L
+                VideoFrame(pts, ByteArray(32 * 32)).also { complete = true }
+            } finally {
+                if (!complete) cancelled += target
+            }
+        }
+        val completed = List(12) { start + it * SYNC_FRAME_STEP_MS }
+        assertEquals(2_400L, testScheduler.currentTime - beganAt)
+        assertEquals(completed + (start + 1_200L), requests)
+        assertEquals(listOf(start + 1_200L), cancelled)
+        assertEquals(completed, frames.map { it.requestedTimeMs })
+        assertEquals(completed.mapIndexed { i, target -> target + if (i % 2 == 0) 0L else 20L },
+            frames.map { it.timeMs })
+    }
+
     @Test
     fun frameAndPcmShareOneBudgetWithoutKeepingPreviousRequestsOrCancellingPlayback() {
         val limit = SyncReadLimit(8)

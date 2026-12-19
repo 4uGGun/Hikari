@@ -3,9 +3,15 @@
 package app.hikari.ui.shorts
 
 import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.test.core.app.ApplicationProvider
@@ -13,7 +19,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.hikari.TestApp
 import app.hikari.ui.player.IncluderHybridSync
 import app.hikari.ui.player.IncluderSync
+import app.hikari.ui.player.SyncProbeIssue
 import app.hikari.ui.player.alignHybrid
+import app.hikari.ui.player.includerHlsAudio
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -31,15 +39,17 @@ import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Duration
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** Real Media3 clipping and PCM capture; no Android hardware decoder, downloads or media files. */
+/** Real Media3 clipping and PCM capture from generated fixtures; no hardware decoder or network. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], application = TestApp::class)
 class SyncDecodedWindowRegressionTest {
@@ -127,6 +137,65 @@ class SyncDecodedWindowRegressionTest {
             assertTrue("expected ${lag}ms; got $result", recovered != null && abs(recovered - lag) <= 25L)
             assertEquals(scenes.flatMap { listOf(it.startMs to false, it.startMs to true) }, reads)
         }
+    }
+
+    @Test fun unsupportedAudioIsNotMissingAndDetachedAudioMustBeUnambiguous() {
+        val audio = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_RAW).build()
+        fun tracks(vararg formats: Format, support: Int = C.FORMAT_HANDLED, selected: Boolean = true) =
+            Tracks(listOf(Tracks.Group(
+                TrackGroup("fixture", *formats), false, IntArray(formats.size) { support },
+                BooleanArray(formats.size) { selected && it == 0 },
+            )))
+
+        val videoOnly = tracks(Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).build())
+        assertEquals(SyncProbeIssue.NO_TRACK, videoOnly.probeAudioIssue())
+        assertEquals(SyncProbeIssue.NO_TRACK, Tracks.EMPTY.probeAudioIssue(true))
+        assertEquals(SyncProbeIssue.DECODE, tracks(audio, support = C.FORMAT_UNSUPPORTED_SUBTYPE).probeAudioIssue())
+        val multi = tracks(audio, audio.buildUpon().setId("another").build())
+        assertNull(multi.probeAudioIssue()) // An ordinary source is allowed to expose several tracks.
+        assertEquals(SyncProbeIssue.TRACK_CHANGED, multi.probeAudioIssue(true))
+        assertEquals(SyncProbeIssue.TRACK_CHANGED, tracks(audio, selected = false).probeAudioIssue(true))
+        assertNull(tracks(audio).probeAudioIssue(true))
+    }
+
+    @Test fun audioOnlyHlsReferencePreservesRealTimestampsAcrossRanges() {
+        // Original 12 s 8 kHz PCM packed by FFmpeg with -hls_time 2 -hls_segment_type fmp4
+        // -hls_playlist_type vod -hls_flags single_file. The tone comes in at episode t=6.1s.
+        // EXT-X-START is deliberately inside the clip; the probe must still start at the requested time.
+        val playlist = javaClass.getResourceAsStream("/includer/pcm-reference.m3u8")!!.use { it.readBytes() }
+        val binary = GZIPInputStream(javaClass.getResourceAsStream("/includer/pcm-reference.m4s.gz")!!)
+            .use { it.readBytes() }
+        val requests = ConcurrentLinkedQueue<Long>()
+        val factory = DataSource.Factory {
+            val source = ByteArrayDataSource { uri ->
+                when (uri.lastPathSegment) {
+                    "pcm-reference.m3u8" -> playlist
+                    "pcm-reference.m4s" -> binary
+                    else -> error("Unexpected URI in in-memory fixture")
+                }
+            }
+            object : DataSource by source {
+                override fun open(dataSpec: DataSpec): Long {
+                    if (dataSpec.uri.lastPathSegment == "pcm-reference.m4s") requests.add(dataSpec.position)
+                    return source.open(dataSpec)
+                }
+            }
+        }
+        val item = MediaItem.fromUri("memory://sync/pcm-reference.m3u8")
+        val media = includerHlsAudio(factory, item)
+        val startMs = 4_500L
+        val durationMs = 5_000L
+        val clip = ClippingMediaSource.Builder(media)
+            .setStartPositionMs(startMs).setEndPositionMs(startMs + durationMs).build()
+        val task = CoroutineScope(Dispatchers.Main.immediate).async {
+            captionAudio(context, clip, startMs, durationMs, syncProbe = true, reportProbeIssues = true,
+                requireUniqueAudio = true)
+        }
+        val pcm = await(task)
+        assertTrue("decoded worth of clip: ${pcm.size} samples", pcm.size in 79_000..80_000)
+        val tone = pcm.indexOfFirst { abs(it) >= 0.5f }
+        assertTrue("scene-relative tone onset: $tone", abs(tone - 1_600 * samplesPerMs) <= 64)
+        assertTrue("did not read actual HLS ranges: $requests", requests.any { it > 60_000 })
     }
 
     @Test fun enclosingDeadlineCancelsAStalledDecodeWithoutReturningSamples() {

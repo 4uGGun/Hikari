@@ -3,7 +3,7 @@ package app.hikari.ui.player
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.random.Random
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -102,7 +102,7 @@ class IncluderVisualFingerprintTest {
     }
 
     @Test
-    fun shortDense24And25FpsCapturesConfirmBothOffsetSignsThroughHybridSync() = runTest {
+    fun shortDense24And25FpsCapturesConfirmBothOffsetSignsThroughHybridSync() = runBlocking {
         val scenes = listOf(IncluderSync.Scene("first", 200_000L), IncluderSync.Scene("second", 300_000L))
         for ((fps, length) in listOf(24 to 12, 25 to 10)) for (lag in listOf(-500L, 500L)) {
             val result = alignHybrid(scenes, samples = { _, _ -> FloatArray(0) }, frames = { start, dub ->

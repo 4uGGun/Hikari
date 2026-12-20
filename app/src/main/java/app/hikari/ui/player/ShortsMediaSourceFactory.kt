@@ -34,7 +34,7 @@ object ShortsMediaSourceFactory {
             return null
         }
 
-        val http = OkHttpDataSource.Factory(playback.restrictedClient ?: container.videoClient)
+        val http = OkHttpDataSource.Factory(playback.restrictedClient ?: container.videoClientFor(playback.mediaSourceId))
             .setDefaultRequestProperties(playback.headers)
         // Keep Hikari's per-source domain policy for playlists and caption audio too.
         val dataSource = if (playback.restrictedClient != null) http else DefaultDataSource.Factory(context, http)

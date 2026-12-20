@@ -1,6 +1,11 @@
 package app.hikari.ui.player
 
 import eu.kanade.tachiyomi.network.HttpException
+import app.hikari.net.SOURCE_TORRENT_UNSUPPORTED
+import app.hikari.net.SourceRouteChanged
+import app.hikari.net.SourceTunnelUnavailable
+import app.hikari.net.SourceNetworkUnsupported
+import app.hikari.sources.HikariRestrictedRouteException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -28,6 +33,10 @@ enum class PlaybackProblem(val message: String, val recovery: PlayerRecovery = P
     ProtectedVideo("Не удалось воспроизвести защищённое видео.", PlayerRecovery.ChooseVideo),
     NoVariants("Для этой серии нет доступных вариантов. Можно вернуться и попробовать другой источник.", PlayerRecovery.Back),
     NoPlayableVariants("Ни один из найденных вариантов не удалось открыть.", PlayerRecovery.ChooseVideo),
+    SourceTorrentRouting(SOURCE_TORRENT_UNSUPPORTED, PlayerRecovery.ChooseVideo),
+    SourceMediaRouting("Этот поток не поддерживает маршрут источника Hikari.", PlayerRecovery.ChooseVideo),
+    TunnelUnavailable("Туннель для этого источника не запущен."),
+    RouteChanged("Маршрут источника изменился. Повторите запрос."),
     TorrentTimeout("Торрент не загрузился вовремя. Возможно, его сейчас никто не раздаёт."),
     TorrentUnavailable("Не удалось открыть торрент.", PlayerRecovery.ChooseVideo),
     TorrentEpisodeMissing("В этой раздаче не найден файл выбранной серии. Попробуйте другую раздачу.", PlayerRecovery.ChooseVideo),
@@ -41,6 +50,9 @@ internal fun primaryPlayerRecovery(recommended: PlayerRecovery, hasVideoChoices:
 internal fun networkProblem(error: Throwable?, timeout: PlaybackProblem): PlaybackProblem? {
     val causes = generateSequence(error) { it.cause }.toList()
     return when {
+        causes.any { it is SourceTunnelUnavailable } -> PlaybackProblem.TunnelUnavailable
+        causes.any { it is SourceRouteChanged } -> PlaybackProblem.RouteChanged
+        causes.any { it is SourceNetworkUnsupported || it is HikariRestrictedRouteException } -> PlaybackProblem.SourceMediaRouting
         causes.any { it is SocketTimeoutException } -> timeout
         causes.any { it is UnknownHostException || it is SocketException || it is SSLException } -> PlaybackProblem.Network
         else -> null
@@ -76,6 +88,9 @@ internal fun videoHttpProblem(code: Int): PlaybackProblem = when (code) {
 
 /** StreamProbe currently reports a fixed diagnostic string, not a status or media type. */
 internal fun probeProblem(reason: String): PlaybackProblem = when (reason) {
+    PlaybackProblem.TunnelUnavailable.message -> PlaybackProblem.TunnelUnavailable
+    PlaybackProblem.RouteChanged.message -> PlaybackProblem.RouteChanged
+    PlaybackProblem.SourceMediaRouting.message -> PlaybackProblem.SourceMediaRouting
     "сервер ответил 401" -> videoHttpProblem(401)
     "сервер ответил 403" -> videoHttpProblem(403)
     "сервер ответил 404" -> videoHttpProblem(404)

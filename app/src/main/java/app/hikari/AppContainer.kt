@@ -7,6 +7,8 @@ import app.hikari.torrent.TrackerScrape
 import app.hikari.torrent.TorrServerClient
 import app.hikari.data.OfflineCovers
 import app.hikari.net.NetworkSetup
+import app.hikari.net.SourceNetworkUnsupported
+import app.hikari.net.SOURCE_TORRENT_UNSUPPORTED
 import app.hikari.data.MyScores
 import app.hikari.data.SkipShifts
 import app.hikari.backup.BackupManager
@@ -76,7 +78,7 @@ class AppContainer(val app: Application) {
         NetworkHelper(
             app, dns = net.dns, proxySelector = net.proxySelector, proxyAuthenticator = net.proxyAuthenticator,
             cloudflareBypass = { settings.current.network.cfBypass },
-        )
+        ).apply { installSourceRouting(net::bindSource, net::filteredSourceRouting) }
     }
 
     /**
@@ -84,7 +86,7 @@ class AppContainer(val app: Application) {
      * no Cloudflare interceptor and no total call limit (a long video is one call).
      */
     val videoClient: OkHttpClient by lazy {
-        network.nonCloudflareClient.newBuilder()
+        network.genericNonCloudflareClient.newBuilder()
             .cache(null)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -96,6 +98,10 @@ class AppContainer(val app: Application) {
             }
             .build()
     }
+    /** Bound transport only: never a substitute for .hikari restricted-client authority. */
+    internal fun videoClientFor(sourceId: Long?): OkHttpClient =
+        if (sourceId == null) videoClient else network.sourceClient(sourceId, videoClient)
+
     /**
      * The player's client for TorrServer streams: the video and the dub and subtitle files of a torrent are all open at
      * once, and all at 127.0.0.1 — under the common limit of 5 requests a host the rest would wait forever.
@@ -103,6 +109,11 @@ class AppContainer(val app: Application) {
     val torrentStreamClient: OkHttpClient by lazy {
         videoClient.newBuilder()
             .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 64 })
+            .addInterceptor { chain ->
+                if (!net.sourceTorrentAllowed(null))
+                    throw SourceNetworkUnsupported(SOURCE_TORRENT_UNSUPPORTED)
+                chain.proceed(chain.request())
+            }
             .build()
     }
     val database: HikariDatabase by lazy { HikariDatabase.build(app) }
@@ -114,7 +125,9 @@ class AppContainer(val app: Application) {
         ExtensionManager(app, network, settings, database.repoDao(), repoApi, scope)
     }
     val sora: SoraModuleManager by lazy {
-        SoraModuleManager(app, network.client, scope, runCatching { WebViewSniffer(app) }.getOrNull())
+        SoraModuleManager(app, network.genericClient, scope, runCatching { WebViewSniffer(app) }.getOrNull(),
+            clientForSource = { sourceId -> network.sourceClient(sourceId) },
+            webViewAllowed = net::sourceWebViewAllowed)
     }
     val soraRepos: SoraRepoManager by lazy { SoraRepoManager(java.io.File(app.filesDir, "sora"), scope, sora::fetchPage) }
     val hikariSources: HikariSourceManager by lazy {
@@ -124,6 +137,8 @@ class AppContainer(val app: Application) {
             scope,
             catalogue = { id -> shikimori.details(id) },
             webUserAgent = webUserAgent,
+            restrictedSourceAllowed = net::restrictedSourceAllowed,
+            webViewAllowed = net::sourceWebViewAllowed,
             cloudflareBypass = { sessions ->
                 val solver = HikariCloudflareSolver(app, sessions, webUserAgent)
                 HikariCloudflareBypass(
@@ -138,19 +153,19 @@ class AppContainer(val app: Application) {
     }
     val sources: SourceManager by lazy { SourceManager(extensions, sora, hikariSources, scope) }
     val shikimori: Shikimori by lazy {
-        Shikimori(network.client, java.io.File(app.filesDir, "standalone_movies.json")) { settings.current.shikimoriMirror }
+        Shikimori(network.genericClient, java.io.File(app.filesDir, "standalone_movies.json")) { settings.current.shikimoriMirror }
     }
-    val aniSkip: AniSkip by lazy { AniSkip(network.client) }
+    val aniSkip: AniSkip by lazy { AniSkip(network.genericClient) }
 
     /** TorrServer for torrent extensions: built in, or the user's own. */
     /** Peers, size and dubs of torrent videos before they are opened. */
     val torrentInspector: TorrentInspector by lazy {
-        TorrentInspector(TrackerScrape(network.client))
+        TorrentInspector(TrackerScrape(network.genericClient))
     }
 
     val torrServer: TorrServerManager by lazy {
         TorrServerManager(
-            app.filesDir, { settings.current }, TorrServerClient(network.client), scope,
+            app.filesDir, { settings.current }, TorrServerClient(network.genericClient), scope,
             proxyUrl = { net.torrentProxyUrl() },
         )
     }
@@ -158,7 +173,7 @@ class AppContainer(val app: Application) {
     /** MyAnimeList (Jikan) and AniList: scores and descriptions by the Shikimori id (= the MyAnimeList id). */
     val external: ExternalCatalogs by lazy {
         ExternalCatalogs(
-            network.client,
+            network.genericClient,
             { ids -> shikimori.scores(ids) },
             java.io.File(app.filesDir, "external_scores.json"),
             shikimoriInfo = { id -> shikimori.details(id) },
@@ -171,7 +186,7 @@ class AppContainer(val app: Application) {
     val skipShifts: SkipShifts by lazy { SkipShifts(app) }
     /** shikimori.rip: the only site logged into; the catalog needs no account. */
     val shikimoriAccount: ShikimoriAccount by lazy {
-        ShikimoriAccount(app, network.client, BuildConfig.SHIKIMORI_RIP_CLIENT_ID, BuildConfig.SHIKIMORI_RIP_CLIENT_SECRET)
+        ShikimoriAccount(app, network.genericClient, BuildConfig.SHIKIMORI_RIP_CLIENT_ID, BuildConfig.SHIKIMORI_RIP_CLIENT_SECRET)
     }
     val backup: BackupManager by lazy { BackupManager(app, database, settings, { extensions }, { sora }) }
 
@@ -209,8 +224,13 @@ class AppContainer(val app: Application) {
         val sourceId = request.header(SOURCE_HEADER)?.toLongOrNull()
         val client = when (val source = sourceId?.let(sources::get)) {
             is HikariSource -> source.mediaClient
-            is AnimeHttpSource -> source.client
-            else -> network.client
+            is AnimeHttpSource -> network.sourceClient(source.id, source.client)
+            null -> {
+                if (sourceId != null && sourceId != Shikimori.SOURCE_ID && net.requiresSourceTunnel(sourceId))
+                    throw SourceNetworkUnsupported("Источник обложки недоступен для выбранного маршрута.")
+                network.genericClient
+            }
+            else -> network.sourceClient(source.id)
         }
         client.newCall(request.newBuilder().removeHeader(SOURCE_HEADER).build())
     }
@@ -239,7 +259,12 @@ class AppContainer(val app: Application) {
             net.torrentProxyChanges(settings.state.map { it.network }).drop(1).collect { torrServer.applySettings() }
         }
         // Torrent extensions ask what a magnet holds: TorrServer answers (and is started for it when needed).
-        eu.kanade.tachiyomi.torrentutils.TorrentUtils.backend = { url, title -> torrServer.info(url, title) }
+        eu.kanade.tachiyomi.torrentutils.TorrentUtils.backend = { url, title ->
+            val sourceId = eu.kanade.tachiyomi.network.SourceRequestScope.currentSourceId
+            if (!net.sourceTorrentAllowed(sourceId))
+                throw SourceNetworkUnsupported(SOURCE_TORRENT_UNSUPPORTED)
+            torrServer.info(url, title)
+        }
         // While the built-in TorrServer runs, its notification is shown (and keeps it alive for another player).
         scope.launch {
             torrServer.status.map { it.running && it.local }.distinctUntilChanged().collect { on ->

@@ -11,8 +11,19 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.UnknownHostException
 
+/** This native source cannot safely use a remote-DNS tunnel without its public-address fence. */
+internal class HikariRestrictedRouteException : IOException(
+    "Этот источник не поддерживает выборочный туннель. Исключите его из туннеля или измените режим маршрутизации.",
+)
+
 /** Network access of a Hikari source, separate from the app's accounts, cookies and proxy. */
-internal class HikariNetwork(private val domains: Set<String>?) {
+internal class HikariNetwork(
+    private val domains: Set<String>?,
+    private val routeAllowed: () -> Boolean = { true },
+) {
+    fun requireRoute() {
+        if (runCatching { routeAllowed() }.getOrDefault(false) != true) throw HikariRestrictedRouteException()
+    }
     fun requireUrl(value: String): HttpUrl {
         val url = value.toHttpUrlOrNull() ?: throw IOException("Нужна корректная HTTPS-ссылка")
         checkUrl(url)
@@ -33,6 +44,7 @@ internal class HikariNetwork(private val domains: Set<String>?) {
         .followRedirects(false)
         .followSslRedirects(false)
         .dns { host ->
+            requireRoute()
             Dns.SYSTEM.lookup(host).also { addresses ->
                 if (addresses.isEmpty() || addresses.any { !isPublic(it) }) {
                     throw UnknownHostException("Недопустимый адрес сервера")
@@ -40,6 +52,7 @@ internal class HikariNetwork(private val domains: Set<String>?) {
             }
         }
         .addInterceptor { chain ->
+            requireRoute()
             val request = chain.request()
             checkUrl(request.url)
             val clean = request.newBuilder()
@@ -51,6 +64,10 @@ internal class HikariNetwork(private val domains: Set<String>?) {
         }
         .apply { loginUserAgent?.let { addInterceptor(it) } }
         .apply { cloudflareBypass?.let { addInterceptor(it) } }
+        .addNetworkInterceptor { chain ->
+            requireRoute()
+            chain.proceed(chain.request())
+        }
         .apply { sessionDiagnostics?.let { addNetworkInterceptor(it) } }
         .build()
 

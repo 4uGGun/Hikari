@@ -71,7 +71,7 @@ class FastPausedSyncTest {
     }
 
     private enum class Fault { NONE, UNRELATED, DONOR_EOF, STALE_ROUTE, USER_RESUMED, TWO_REAL_COPIES, FALSE_SHORT_COPY }
-    private data class Read(val donor:Boolean,val start:Long,val duration:Long,val step:Long)
+    private data class Read(val donor:Boolean,val start:Long,val duration:Long,val step:Long,val sequential:Boolean)
     private data class Result(val finding:PlayingFinding?, val applied:List<Int>, val currentOffset:Int)
 
     private fun search(truth:Int,fault:Fault=Fault.NONE):Result {
@@ -93,14 +93,17 @@ class FastPausedSyncTest {
                 assertEquals(sourceKey,s)
                 runBlocking {
                     runFastWidePlaying(evidenceKey,g,plan,runModel) sample@ { donor,start,cfg ->
-                        reads+=Read(donor,start,cfg.windowMs,cfg.stepMs)
+                        reads+=Read(donor,start,cfg.windowMs,cfg.stepMs,cfg.sequentialDonor)
                         if(donor && cancel){
                             donorEntered.countDown()
                             check(callerReleased.await(6,TimeUnit.SECONDS))
                             g.check()
                         }
-                        if(donor && fault==Fault.DONOR_EOF && start==plan.donorPieces.last().startMs)
-                            return@sample emptyList()
+                        if (donor && fault == Fault.DONOR_EOF)
+                            return@sample (0 until 160).map { i ->
+                                val requested = start + i * cfg.stepMs
+                                VideoFrame(requested + 10, ByteArray(1024), 32, 32, requestedTimeMs = requested)
+                            }
                         val phase=if(donor)19L else 7L
                         buildList {
                             for(request in start until start+cfg.windowMs step cfg.stepMs){
@@ -161,10 +164,11 @@ class FastPausedSyncTest {
             }
             runner.update(after)
             val elapsed=(System.nanoTime()-t0)/1_000_000.0
-            val wanted=plan.picturePieces.map{Read(false,it.startMs,it.lengthMs,400)}+
-                plan.donorPieces.map{Read(true,it.startMs,it.lengthMs,400)}
-            assertEquals("one target and one signed donor corridor, only physical pieces",
-                if(cancel)wanted.take(plan.picturePieces.size+1) else wanted,reads)
+            val wanted = listOf(
+                Read(false, plan.picture.startMs, plan.picture.lengthMs, 400, false),
+                Read(true, plan.donorCoarse.startMs, plan.donorCoarse.lengthMs, 400, true),
+            )
+            assertEquals("one picture read and one entire signed donor corridor", wanted, reads)
             assertEquals("no reopening for second scene / narrow fallback / retries",reads.distinct().size,reads.size)
             assertEquals("no second foreground search",1,runner.stats().starts)
             assertFalse(runner.stats().retryPending)
@@ -183,6 +187,14 @@ class FastPausedSyncTest {
         val lag=r.applied.single()
         assertTrue("lag truth=$truth applied=$lag finding=${r.finding}",abs(lag-truth)<=120)
         assertEquals(lag,r.currentOffset)
+    }
+
+    @Test fun actualLengthMismatchStartsOneWideSearchButCannotSupplyItsOffset() {
+        val gate = DurationAutoSync().apply { bind(12) }
+        val lengths = VodLengths.from(1_320_000, 1_335_000) // Intentionally +15 s, NOT the true lag
+        assertTrue(gate.claim(12, lengths))
+        expectedLag(-37_180)
+        assertFalse(gate.claim(12, lengths))
     }
 
     @Test fun bestWideLagFindsNegative37180WithOnePausedAcquisition()=expectedLag(-37_180)

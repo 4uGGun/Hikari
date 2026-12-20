@@ -84,9 +84,23 @@ class CloudflareInterceptor(
         val headers = parseHeaders(originalRequest.headers)
 
         executor.execute {
-            webview = createWebView(originalRequest)
+            if (!sourceWebViewAllowed(originalRequest)) {
+                latch.countDown()
+                return@execute
+            }
+            webview = try { createWebView(originalRequest) } catch (_: IOException) {
+                latch.countDown()
+                return@execute
+            }
 
             webview.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    if (sourceWebViewAllowed(originalRequest)) return null
+                    latch.countDown()
+                    return WebResourceResponse("text/plain", "UTF-8", 403, "Route changed", emptyMap(),
+                        java.io.ByteArrayInputStream(ByteArray(0)))
+                }
+
                 override fun onPageFinished(view: WebView, url: String) {
                     fun isCloudFlareBypassed(): Boolean {
                         return cookieManager.get(origRequestUrl.toHttpUrl())

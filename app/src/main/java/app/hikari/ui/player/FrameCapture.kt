@@ -55,12 +55,19 @@ private const val SHADOW_FRAME_STARTUP_MS = 8_000L
 private const val SHADOW_FRAME_TIMEOUT_CAP_MS = 45_000L
 private const val SHADOW_PACED_HEADROOM_MS = 20_000L
 internal const val PAUSED_FRAME_CONNECT_MS = 4_000
+internal const val SYNC_ATTEMPT_REQUEST_LIMIT = 160
+internal const val SYNC_SEQUENTIAL_DONOR_TIMEOUT_MS = 4 * SHADOW_FRAME_TIMEOUT_CAP_MS
 
 /** High-bitrate selected HLS can exceed 16 MiB in a 34-second fragment before the shared
  * 96 MiB cap is reached. Only the explicit paused search gets bounded per-piece headroom.
  * Neither the rate nor the whole-attempt byte, time or seek limits change. */
-internal fun frameCaptureByteCap(plan: SyncFrameCapturePlan, fastPaused: Boolean): Long =
-    (when {
+internal fun frameCaptureByteCap(
+    plan: SyncFrameCapturePlan,
+    fastPaused: Boolean,
+    sharedByteCap: Long = 96L * 1024 * 1024,
+): Long =
+    if (fastPaused && plan.sequentialDonor) sharedByteCap
+    else (when {
         fastPaused && plan.shadowMode == ShadowFrameMode.SPARSE && plan.windowMs >= 18_000L -> 24L
         plan.extendedOpening || plan.shadowMode != null -> 16L
         else -> 8L
@@ -88,6 +95,8 @@ internal data class SyncFrameCapturePlan(
     val lateOpening: Boolean = false,
     val lateStartMs: Long? = null,
     val shadowMode: ShadowFrameMode? = null,
+    /** Applies to exactly the paused Fast Wide donor corridor; never to an active player. */
+    val sequentialDonor: Boolean = false,
 ) {
     companion object {
         // Allow real-time media delivery plus manifest/setup and decode preroll. This budget is
@@ -100,6 +109,10 @@ internal data class SyncFrameCapturePlan(
             return SyncFrameCapturePlan(windowMs, mode.step, shadowTimeoutMs(windowMs), shadowMode = mode)
         }
         fun shadowSparse(windowMs: Long) = shadow(windowMs, ShadowFrameMode.SPARSE)
+        fun sequentialFastDonor(windowMs: Long) = SyncFrameCapturePlan(
+            windowMs, ShadowFrameMode.SPARSE.step, SYNC_SEQUENTIAL_DONOR_TIMEOUT_MS,
+            shadowMode = ShadowFrameMode.SPARSE, sequentialDonor = true,
+        )
         fun shadowFine(windowMs: Long = 5_000L) = shadow(windowMs, ShadowFrameMode.FINE)
         fun shadowDense(windowMs: Long = 3_000L) = shadow(windowMs, ShadowFrameMode.DENSE)
     }
@@ -108,7 +121,11 @@ internal data class SyncFrameCapturePlan(
         shadowMode == null && windowMs == OpeningFrameSync.SCAN_LIMIT_MS && stepMs == COARSE_SYNC_FRAME_STEP_MS
 
     init {
-        if (shadowMode == null) {
+        if (sequentialDonor) {
+            require(shadowMode == ShadowFrameMode.SPARSE && stepMs == shadowMode.step &&
+                windowMs == WidePlayingPlan.FAST_DONOR_CORRIDOR_MS && !lateOpening && lateStartMs == null &&
+                timeoutMs in 1L..SYNC_SEQUENTIAL_DONOR_TIMEOUT_MS)
+        } else if (shadowMode == null) {
             require(stepMs in SYNC_FRAME_STEP_MS..COARSE_SYNC_FRAME_STEP_MS)
             require((extendedOpening || windowMs in stepMs..20_000L) && (windowMs - 1) / stepMs < 40L)
             require(timeoutMs in 1L..(if (extendedOpening) 7_500L else 4_000L))
@@ -141,7 +158,8 @@ internal data class SyncFrameCapturePlan(
 
     /** Allow a paused auxiliary read to resume within the unchanged hard per-window cap. */
     fun effectiveWallTimeoutMs(oneTapPaced: Boolean): Long =
-        if (oneTapPaced && shadowMode != null) minOf(timeoutMs + SHADOW_PACED_HEADROOM_MS, SHADOW_FRAME_TIMEOUT_CAP_MS)
+        if (oneTapPaced && shadowMode != null && !sequentialDonor)
+            minOf(timeoutMs + SHADOW_PACED_HEADROOM_MS, SHADOW_FRAME_TIMEOUT_CAP_MS)
         else timeoutMs
 
     fun canRetainOpeningDetails(startMs: Long): Boolean =
@@ -205,8 +223,9 @@ internal suspend fun captureSyncFrames(
     if (!plan.canStartAt(startMs))
         return@withContext unavailable(SyncProbeIssue.NOT_SEEKABLE)
     // These wider/higher-frequency modes are NEVER an unmetered foreground or GL fallback.
-    if (plan.shadowMode != null && (limit.shadow == null || shadowDispatcher == null))
-        return@withContext unavailable(SyncProbeIssue.BUDGET)
+    if (plan.shadowMode != null && (limit.shadow == null || shadowDispatcher == null) ||
+        plan.sequentialDonor && limit.shadow?.policy?.requiresExplicitPause != true
+    ) return@withContext unavailable(SyncProbeIssue.BUDGET)
     limit.shadow?.check()
     if (limit.exhausted) {
         if (plan.shadowMode != null) Diag.i("Player", "Wide read budget exhausted before capture: " + limit.diagnosticCounters())
@@ -240,10 +259,19 @@ internal suspend fun captureSyncFrames(
     val pacedDeadlineMs = if (pacedWall) SystemClock.elapsedRealtime() + wallTimeoutMs else null
     try {
         FrameReadBudget(
-            remaining = frameCaptureByteCap(plan, fastPaused),
+            remaining = frameCaptureByteCap(plan, fastPaused, guardPolicy?.maxSourceBytes ?: 0L),
             only = url.takeIf { torrent }, limit = limit, timeoutMs = wallTimeoutMs,
             admittedReadIdleMs = if (patientIdle) 4_000 else null,
             admittedConnectMs = if (patientIdle && fastPaused) PAUSED_FRAME_CONNECT_MS else null,
+            // A 2 s HLS media playlist needs about 70 requests for the full single corridor.
+            // No larger shared request cap than the four old fragments had together.
+            maxRequests = if (plan.sequentialDonor) SYNC_ATTEMPT_REQUEST_LIMIT else 48,
+            profile = if (fastPaused) ({ stats ->
+                Diag.i("Player", "Fast capture transport: sequential=" + plan.sequentialDonor +
+                    ", networkRequests=" + stats.requests + ", responseHeaders=" + stats.responses +
+                    ", successfulBodyBytes=" + stats.bodyBytes + ", firstResponseMs=" + stats.firstResponseMs +
+                    ", elapsedMs=" + stats.wallMs)
+            }) else null,
         ).use { budget ->
             val probeClient = budget.attach(client, activeReuse)
             if (plan.shadowMode != null) {
@@ -449,7 +477,7 @@ private fun Bitmap.luma(): ByteArray? {
 /** One alignment attempt only. Never hold media, URLs, credentials or clients between attempts. */
 internal class SyncReadLimit(private var bytes: Long = 48L * 1024 * 1024,
     val shadow:hikari.syncnet.bg.ShadowGuard?=null) {
-    private var requests = 160
+    private var requests = SYNC_ATTEMPT_REQUEST_LIMIT
     val exhausted get() = synchronized(this) { bytes <= 0 || requests <= 0 }
 
     @Synchronized
@@ -498,6 +526,11 @@ internal fun matchesSyncByteResponse(
     return lengthMinusOne < Long.MAX_VALUE && (bodyLength == -1L || bodyLength == lengthMinusOne + 1L)
 }
 
+/** Never carry request details, headers, URL labels or original errors to the journal. */
+internal data class FrameReadProfile(
+    val requests: Int, val responses: Int, val bodyBytes: Long, val firstResponseMs: Long?, val wallMs: Long,
+)
+
 /** One bounded HTTP capture, with limits also shared across both streams and all windows. */
 internal class FrameReadBudget(
     private var remaining: Long = 8L * 1024 * 1024,
@@ -506,9 +539,17 @@ internal class FrameReadBudget(
     private val timeoutMs: Long = FRAME_TIMEOUT_MS,
     private val admittedReadIdleMs: Int? = null,
     private val admittedConnectMs: Int? = null,
+    private val maxRequests: Int = 48,
+    private val profile: ((FrameReadProfile) -> Unit)? = null,
 ) : Interceptor, AutoCloseable {
+    init { require(maxRequests in 1..SYNC_ATTEMPT_REQUEST_LIMIT) }
     private val calls = mutableListOf<Call>()
     private var closed = false
+    private val openedNs = System.nanoTime()
+    private var responses = 0
+    private var bodyBytes = 0L
+    private var firstResponseMs: Long? = null
+    private fun elapsedMs() = (System.nanoTime() - openedNs) / 1_000_000L
 
     companion object {
         fun forAudio(url: String, limit: SyncReadLimit): FrameReadBudget {
@@ -543,7 +584,7 @@ internal class FrameReadBudget(
         synchronized(this) {
             limit.shadow?.checkTransport()
             if (closed || (only != null && request.url != only)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
-            if (remaining <= 0 || calls.size >= 48) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
+            if (remaining <= 0 || calls.size >= maxRequests) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
             limit.open()
             calls += chain.call()
         }
@@ -558,6 +599,10 @@ internal class FrameReadBudget(
                 .withReadTimeout(bound(chain.readTimeoutMillis(), admittedReadIdleMs ?: timeout), TimeUnit.MILLISECONDS)
         } ?: chain
         val response = transport.proceed(request)
+        if (profile != null) synchronized(this) {
+            responses++
+            if (firstResponseMs == null) firstResponseMs = elapsedMs()
+        }
         val requestedRange = request.header("Range")
         if (response.code == 401 || response.code == 403 || response.code == 404) {
             response.close()
@@ -593,6 +638,7 @@ internal class FrameReadBudget(
                     synchronized(this@FrameReadBudget) {
                         remaining += reserved - used
                         limit.refund(reserved - used)
+                        if (profile != null) bodyBytes += used
                     }
                 }
             }
@@ -601,10 +647,15 @@ internal class FrameReadBudget(
     }
 
     override fun close() {
-        val pending = synchronized(this) {
+        val (pending, stats) = synchronized(this) {
+            if (closed) return
             closed = true
-            calls.toList().also { calls.clear() }
+            val stats = profile?.let {
+                FrameReadProfile(calls.size, responses, bodyBytes, firstResponseMs, elapsedMs())
+            }
+            calls.toList().also { calls.clear() } to stats
         }
         pending.forEach { it.cancel() }
+        if (stats != null) runCatching { profile?.invoke(stats) }
     }
 }

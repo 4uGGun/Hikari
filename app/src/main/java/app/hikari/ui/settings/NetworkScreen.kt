@@ -40,6 +40,7 @@ import app.hikari.net.NetCheck
 import app.hikari.net.NetSettings
 import app.hikari.net.ProxyKind
 import app.hikari.net.TunnelState
+import app.hikari.net.TunnelSourceMode
 import app.hikari.net.Warp
 import app.hikari.net.WgConfig
 import app.hikari.ui.components.CardSurface
@@ -54,7 +55,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * «Настройки → Сеть»: DNS-over-HTTPS, a SOCKS5 / HTTP proxy and the WireGuard / AmneziaWG tunnel (WARP or the
- * user's own «.conf»). Everything of Hikari goes the chosen way: the catalogue, the sources, the player, WebView.
+ * user's own «.conf»). Installed supported sources can use a separate policy for the built-in tunnel.
  */
 @Composable
 fun NetworkScreen(onBack: () -> Unit) {
@@ -63,13 +64,44 @@ fun NetworkScreen(onBack: () -> Unit) {
     val all by container.settings.state.collectAsState()
     val tunnelState by container.net.tunnel.state.collectAsState()
     val systemVpn by container.net.systemVpnActive.collectAsState()
+    val entries by container.sources.entries.collectAsState()
+    val sourceOptions = remember(entries) { installedTunnelSources(entries) }
+
+    NetworkScreenContent(
+        net = all.network,
+        tunnelState = tunnelState,
+        systemVpn = systemVpn,
+        sourceOptions = sourceOptions,
+        onBack = onBack,
+        save = container.settings::updateNetwork,
+        checkNetwork = { NetCheck.run(container.network.genericClient).text },
+        generateWarp = {
+            val (private, public) = container.net.tunnel.generateKeys()
+            Warp.register(container.network.genericNonCloudflareClient, private, public)
+        },
+        vpnIsActive = { container.net.systemVpnActive.value },
+    )
+}
+
+@Composable
+internal fun NetworkScreenContent(
+    net: NetSettings,
+    tunnelState: TunnelState,
+    systemVpn: Boolean,
+    sourceOptions: List<TunnelSourceOption>,
+    onBack: () -> Unit,
+    save: ((NetSettings) -> NetSettings) -> Unit,
+    checkNetwork: suspend () -> String,
+    generateWarp: suspend () -> String,
+    vpnIsActive: () -> Boolean,
+) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val net = all.network
-    fun save(v: NetSettings) = container.settings.setNetwork(v)
 
     var check by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
     var editConfig by remember { mutableStateOf(false) }
+    var editSourceRouting by remember { mutableStateOf(false) }
     var editProxy by remember { mutableStateOf(false) }
     var editDoh by remember { mutableStateOf(false) }
     var warpBusy by remember { mutableStateOf(false) }
@@ -86,7 +118,7 @@ fun NetworkScreen(onBack: () -> Unit) {
                     text to name
                 }
             }
-            result.onSuccess { (text, name) -> save(net.copy(tunnelConfig = text, tunnelName = name, tunnel = true)) }
+            result.onSuccess { (text, name) -> save { it.copy(tunnelConfig = text, tunnelName = name, tunnel = true) } }
                 .onFailure { message = "Файл не подошёл: ${it.message}" }
         }
     }
@@ -105,6 +137,8 @@ fun NetworkScreen(onBack: () -> Unit) {
                         Text(
                             check ?: if (systemVpn) {
                                 "Встроенный туннель и прокси Hikari не используются, пока активен VPN Android."
+                            } else if (net.tunnelActive && net.tunnelSourceMode != TunnelSourceMode.ALL) {
+                                "Проверка ниже относится к общему соединению Hikari. Для источников действуют отдельные правила."
                             } else ("Каталог, источники, плеер и WebView идут этим путём. " +
                                 if (net.torrents && (net.tunnelActive || net.proxyActive)) "Торренты — тоже." else "Торренты — мимо него."),
                             style = MaterialTheme.typography.bodySmall,
@@ -116,7 +150,7 @@ fun NetworkScreen(onBack: () -> Unit) {
                             checking = true
                             scope.launch {
                                 check = try {
-                                    NetCheck.run(container.network.client).text
+                                    checkNetwork()
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Throwable) {
@@ -135,7 +169,8 @@ fun NetworkScreen(onBack: () -> Unit) {
                         if (net.tunnelConfig.isBlank()) "Сначала добавьте конфигурацию или получите WARP" else if (systemVpn && net.tunnelActive) "Приостановлен: активен VPN Android" else tunnelText(net, tunnelState),
                         net.tunnelActive,
                         enabled = net.tunnelConfig.isNotBlank(),
-                    ) { save(net.copy(tunnel = it)) }
+                    ) { enabled -> save { it.copy(tunnel = enabled) } }
+                    NavRow("Источники через туннель", tunnelSourceSummary(net, sourceOptions)) { editSourceRouting = true }
                     NavRow(
                         if (warpBusy) "Получаю WARP…" else "Получить WARP",
                         "Бесплатный Cloudflare WARP с обфускацией AmneziaWG — конфигурация создастся сама",
@@ -144,10 +179,9 @@ fun NetworkScreen(onBack: () -> Unit) {
                         warpBusy = true
                         scope.launch {
                             try {
-                                val (private, public) = container.net.tunnel.generateKeys()
-                                val conf = Warp.register(container.network.nonCloudflareClient, private, public)
-                                save(net.copy(tunnelConfig = conf, tunnelName = "WARP", tunnel = true))
-                                message = if (container.net.systemVpnActive.value) {
+                                val conf = generateWarp()
+                                save { it.copy(tunnelConfig = conf, tunnelName = "WARP", tunnel = true) }
+                                message = if (vpnIsActive()) {
                                     "WARP настроен. Туннель запустится после отключения VPN Android."
                                 } else "WARP готов, туннель включён"
                             } catch (e: CancellationException) {
@@ -173,9 +207,9 @@ fun NetworkScreen(onBack: () -> Unit) {
                         "Тип",
                         ProxyKind.entries.map { it.title },
                         ProxyKind.entries.indexOf(net.proxy),
-                        description = if (net.tunnelActive) "Пока включён туннель, прокси не используется" else
+                        description = if (net.tunnelActive) "Прокси не используется для запросов через встроенный туннель" else
                             "SOCKS5 или HTTP-прокси для всего приложения. MTProto — протокол только для Telegram, приложениям он не подходит",
-                    ) { save(net.copy(proxy = ProxyKind.entries[it])) }
+                    ) { selected -> save { it.copy(proxy = ProxyKind.entries[selected]) } }
                     if (net.proxy != ProxyKind.NONE) {
                         NavRow(
                             "Сервер",
@@ -197,7 +231,7 @@ fun NetworkScreen(onBack: () -> Unit) {
                         },
                         net.torrents && way,
                         enabled = way,
-                    ) { save(net.copy(torrents = it)) }
+                    ) { enabled -> save { it.copy(torrents = enabled) } }
                 }
             }
             item {
@@ -207,7 +241,7 @@ fun NetworkScreen(onBack: () -> Unit) {
                         "Автоматическая проверка браузера выполняется в WebView. Для источников Hikari запрос " +
                             "повторяется один раз после получения новой сессии. Интерактивную капчу нужно пройти вручную через вход на сайт.",
                         net.cfBypass,
-                    ) { save(net.copy(cfBypass = it)) }
+                    ) { enabled -> save { it.copy(cfBypass = enabled) } }
                 }
             }
             item {
@@ -220,7 +254,7 @@ fun NetworkScreen(onBack: () -> Unit) {
                             "Через туннель и SOCKS5 адреса определяет их сервер",
                     ) { i ->
                         val provider = DnsProvider.entries[i]
-                        save(net.copy(dns = provider))
+                        save { it.copy(dns = provider) }
                         if (provider == DnsProvider.CUSTOM && net.customDoh.isBlank()) editDoh = true
                     }
                     if (net.dns == DnsProvider.CUSTOM) {
@@ -231,25 +265,47 @@ fun NetworkScreen(onBack: () -> Unit) {
         }
     }
 
+    if (editSourceRouting) {
+        TunnelSourceRulesDialog(
+            initialMode = net.tunnelSourceMode, initialIds = net.tunnelSourceIds,
+            sources = sourceOptions, onDismiss = { editSourceRouting = false },
+            onSave = { mode, ids ->
+                save { it.copy(tunnelSourceMode = mode, tunnelSourceIds = ids) }
+                editSourceRouting = false
+            },
+        )
+    }
     if (editConfig) {
         ConfigDialog(
             initial = net.tunnelConfig,
             onDismiss = { editConfig = false },
             onDelete = if (net.tunnelConfig.isBlank()) null else {
-                { save(net.copy(tunnelConfig = "", tunnelName = "", tunnel = false)); editConfig = false }
+                {
+                    save { it.copy(tunnelConfig = "", tunnelName = "", tunnel = false) }
+                    editConfig = false
+                }
             },
             onSave = { text ->
-                val name = if (text == net.tunnelConfig) net.tunnelName else "Своя"
-                save(net.copy(tunnelConfig = text, tunnelName = name, tunnel = true))
+                save { current ->
+                    val name = if (text == current.tunnelConfig) current.tunnelName else "Своя"
+                    current.copy(tunnelConfig = text, tunnelName = name, tunnel = true)
+                }
                 editConfig = false
             },
         )
     }
     if (editProxy) {
-        ProxyDialog(net, onDismiss = { editProxy = false }) { save(it); editProxy = false }
+        ProxyDialog(net, onDismiss = { editProxy = false }) { edit ->
+            save { it.copy(proxyHost = edit.proxyHost, proxyPort = edit.proxyPort,
+                proxyUser = edit.proxyUser, proxyPassword = edit.proxyPassword) }
+            editProxy = false
+        }
     }
     if (editDoh) {
-        DohDialog(net.customDoh, onDismiss = { editDoh = false }) { save(net.copy(customDoh = it, dns = DnsProvider.CUSTOM)); editDoh = false }
+        DohDialog(net.customDoh, onDismiss = { editDoh = false }) { url ->
+            save { it.copy(customDoh = url, dns = DnsProvider.CUSTOM) }
+            editDoh = false
+        }
     }
     message?.let { text ->
         AlertDialog(
@@ -267,7 +323,7 @@ internal fun routeText(net: NetSettings, tunnel: TunnelState, systemVpn: Boolean
         is TunnelState.Running -> ""
         is TunnelState.Failed -> " (не работает)"
         else -> " (запускается)"
-    }
+    } + if (net.tunnelSourceMode == TunnelSourceMode.ALL) "" else " · фильтр источников"
     net.proxyActive -> "через ${net.proxy.title} ${net.proxyHost}:${net.proxyPort}"
     else -> "напрямую" + if (net.dohUrl != null) " · DNS ${if (net.dns == DnsProvider.CUSTOM) "свой" else net.dns.title}" else ""
 }

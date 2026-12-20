@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -230,7 +231,8 @@ fun SettingsScreen(
         onOpenNetwork = onOpenNetwork,
         networkSummary = run {
             val tunnel by c.net.tunnel.state.collectAsStateWithLifecycle()
-            "Сейчас " + routeText(settings.network, tunnel)
+            val systemVpn by c.net.systemVpnActive.collectAsStateWithLifecycle()
+            "Сейчас " + routeText(settings.network, tunnel, systemVpn)
         },
         onClearImages = {
             scope.launch {
@@ -357,6 +359,7 @@ fun SettingsContent(
             if (category == null) {
                 item {
                     Group("Разделы настроек") {
+                        NavRow("Сеть", networkSummary ?: "DNS, прокси и туннель", onOpenNetwork)
                         SettingsCategory.entries.forEach { section ->
                             NavRow(section.title, section.description) {
                                 when (section) {
@@ -589,6 +592,7 @@ fun NavRow(title: String, subtitle: String?, onClick: () -> Unit) {
         val icon = when (title) {
             "Оформление" -> Icons.Rounded.Palette
             SettingsCategory.ICON.title -> Icons.Rounded.Apps
+            "Сеть" -> Icons.Rounded.Wifi
             "Каталог и профиль" -> Icons.Rounded.TravelExplore
             "Источники" -> Icons.Rounded.Extension
             "Торренты", "Резервные копии" -> Icons.Rounded.CloudDownload

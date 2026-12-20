@@ -41,7 +41,7 @@ import java.util.concurrent.atomic.AtomicLong
 /** An error thrown by the module's script (its message is shown to the user). */
 class SoraScriptException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-/** HTTP clients shared by all modules. */
+/** Both redirect policies inherit the parent transport and its source identity, if bound. */
 class SoraHttp(base: OkHttpClient, callTimeoutSeconds: Long = 30) {
     val client: OkHttpClient = base.newBuilder()
         .cache(null)
@@ -61,7 +61,27 @@ class SoraHttp(base: OkHttpClient, callTimeoutSeconds: Long = 30) {
 /** Loads pages in an invisible browser and reports the requests they make (Sora's `networkFetch`). */
 fun interface SoraBrowser {
     fun sniff(url: String, optionsJson: String, done: (resultJson: String) -> Unit)
+
+    fun sniffWhenPermitted(url: String, optionsJson: String, permitted: () -> Boolean, done: (String) -> Unit) {
+        if (!soraBrowserPermitted(permitted)) return done(soraBrowserFailure(url, SOURCE_WEBVIEW_ROUTE_ERROR))
+        sniff(url, optionsJson) { result ->
+            done(if (soraBrowserPermitted(permitted)) result else soraBrowserFailure(url, SOURCE_WEBVIEW_ROUTE_ERROR))
+        }
+    }
 }
+
+internal const val SOURCE_WEBVIEW_ROUTE_ERROR =
+    "networkFetch недоступен для текущего маршрута. Измените режим туннеля в настройках сети."
+
+internal fun soraBrowserPermitted(permitted: () -> Boolean): Boolean =
+    try { permitted() } catch (_: Exception) { false }
+
+internal fun soraBrowserFailure(url: String, error: String): String = buildJsonObject {
+    put("originalUrl", url)
+    put("requests", JsonArray(emptyList()))
+    put("success", false)
+    put("error", error)
+}.toString()
 
 /**
  * Runs one module's script in its own QuickJS context. The context lives on a dedicated thread (QuickJS is
@@ -73,6 +93,7 @@ class SoraRuntime(
     private val http: SoraHttp,
     private val browser: SoraBrowser? = null,
     private val sourceBootstrap: String? = null,
+    private val browserRouteAllowed: () -> Boolean = { true },
 ) : Closeable {
 
     private val pending = ConcurrentHashMap<String, CompletableDeferred<String?>>()
@@ -263,16 +284,11 @@ class SoraRuntime(
         private fun onSniff(id: String, url: String, optionsJson: String) {
             val b = browser
             if (b == null) {
-                reply(id, true, buildJsonObject {
-                    put("originalUrl", url)
-                    put("requests", JsonArray(emptyList()))
-                    put("success", false)
-                    put("error", "networkFetch недоступен")
-                }.toString())
+                reply(id, true, soraBrowserFailure(url, "networkFetch недоступен"))
                 return
             }
-            Diag.i(TAG, "$name: networkFetch ${url.take(120)}")
-            b.sniff(url, optionsJson) { result -> reply(id, true, result) }
+            // Never mutate process-wide WebView proxy settings for a module request.
+            b.sniffWhenPermitted(url, optionsJson, browserRouteAllowed) { result -> reply(id, true, result) }
         }
 
         private fun onTimer(id: String, ms: Long) = postDelayed(ms.coerceIn(0L, 10 * 60_000L)) {

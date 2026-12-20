@@ -42,6 +42,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -77,7 +78,13 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import android.view.LayoutInflater
 import app.hikari.R
+import app.hikari.catalog.CatalogFilter
+import app.hikari.catalog.CatalogGenres
+import app.hikari.data.db.CategoryEntity
+import app.hikari.ui.home.CatalogFilterConstraints
+import app.hikari.ui.home.CatalogFilterContent
 import app.hikari.data.ShortsCaptionStyle
+import app.hikari.data.ShortsTitleMode
 import app.hikari.player.ShortsLengthPreset
 import app.hikari.ui.LocalBottomBarPadding
 import app.hikari.player.ShortsEpisode
@@ -411,6 +418,28 @@ private fun ShortsSideAction(
     }
 }
 
+/** Keeps the existing gear/dialog state across feed reloads, including an empty feed. */
+@Composable
+internal fun ShortsQuickPrefsHost(
+    onVisibilityChange: (Boolean) -> Unit,
+    content: @Composable (openQuickPrefs: () -> Unit) -> Unit,
+    sheet: @Composable (closeQuickPrefs: () -> Unit) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    content {
+        if (!open) {
+            open = true
+            onVisibilityChange(true)
+        }
+    }
+    if (open) sheet {
+        if (open) {
+            open = false
+            onVisibilityChange(false)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ShortsSettingsSheet(
@@ -429,12 +458,90 @@ internal fun ShortsSettingsSheet(
     captionHeight: Int,
     onCaptionHeightChange: (Int) -> Unit,
     onModelChange: (CaptionModel?) -> Unit,
+    titleMode: ShortsTitleMode,
+    titleFilter: CatalogFilter,
+    adult: Boolean,
+    filterLists: List<CategoryEntity>,
+    onFeedPrefsChange: (ShortsTitleMode, CatalogFilter) -> Unit,
 ) {
     var localZoom by remember(cropZoom) { mutableFloatStateOf(cropZoom) }
-    ModalBottomSheet(onDismissRequest = onDismiss,
+    var mode by remember { mutableStateOf(titleMode) }
+    var filter by remember { mutableStateOf(titleFilter) }
+    var advanced by remember { mutableStateOf(false) }
+    var finishing by remember { mutableStateOf(false) }
+    val finish = {
+        if (!finishing) {
+            finishing = true
+            if (mode != titleMode || filter != titleFilter) onFeedPrefsChange(mode, filter)
+            onDismiss()
+        }
+    }
+    ModalBottomSheet(onDismissRequest = finish,
         sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        if (advanced) {
+            Column(Modifier.fillMaxWidth()) {
+                TextButton(onClick = { advanced = false }, modifier = Modifier.padding(horizontal = 12.dp)) {
+                    Text("Назад к настройкам Shorts")
+                }
+                CatalogFilterContent(
+                    filter = filter,
+                    onChange = { filter = it },
+                    onReset = { filter = CatalogFilter() },
+                    onApply = finish,
+                    adult = adult,
+                    lists = filterLists,
+                    constraints = shortsCatalogFilterConstraints(mode),
+                )
+            }
+            return@ModalBottomSheet
+        }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
-            Text("Настройки шортсов", style = MaterialTheme.typography.titleLarge)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Настройки шортсов", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = finish) { Text("Готово") }
+            }
+            Spacer(Modifier.height(18.dp))
+            Text("Подборка тайтлов", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ShortsTitleMode.entries.forEach { choice ->
+                    FilterChip(
+                        selected = mode == choice,
+                        onClick = { mode = choice },
+                        label = { Text(choice.title) },
+                    )
+                }
+            }
+            Text(mode.description + " Серия выбирается случайно.", style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(10.dp))
+            Text("Жанры", style = MaterialTheme.typography.titleSmall)
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val genres = CatalogGenres.genres + if (adult) CatalogGenres.adult else emptyList()
+                for (genre in genres) {
+                    val included = genre.id in filter.genres
+                    val excluded = genre.id in filter.excludedGenres
+                    FilterChip(
+                        selected = included,
+                        onClick = {
+                            filter = filter.copy(
+                                genres = if (included) filter.genres - genre.id else filter.genres + genre.id,
+                                excludedGenres = filter.excludedGenres - genre.id,
+                            )
+                        },
+                        label = { Text(if (excluded) "Без: ${genre.title}" else genre.title) },
+                    )
+                }
+            }
+            TextButton(onClick = { advanced = true }) {
+                Text(if (filter.activeCount == 0) "Больше фильтров" else "Больше фильтров (${filter.activeCount})")
+            }
+            Text("Подборка обновится, когда закроешь настройки.", style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(18.dp))
             CaptionOptions(modelState, captionError, onModelChange)
             if (modelState.selected != null && modelState.downloading == null && captionError == null && captionStatus != null) {
@@ -483,6 +590,14 @@ internal fun ShortsSettingsSheet(
         }
     }
 }
+
+private fun shortsCatalogFilterConstraints(mode: ShortsTitleMode) = CatalogFilterConstraints(
+    selectionDescription = "По умолчанию действует режим «${mode.title}». Сортировка меняет подбор тайтлов, а серии всё равно выбираются случайно.",
+    allowSortOverride = true,
+    allowedStatuses = if (mode == ShortsTitleMode.ONGOING) emptySet() else setOf("ongoing", "released", "latest"),
+    minScore = 7.takeIf { mode == ShortsTitleMode.BEST },
+    excludedKinds = setOf("music", "pv", "cm"),
+)
 
 @Composable
 private fun ShortsProgressBar(

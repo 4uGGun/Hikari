@@ -42,6 +42,12 @@ enum class ShortsCaptionStyle(val title: String) {
     HIGHLIGHT("Караоке"), CLASSIC("Классика"), WORD("По слову"), NEON("Неон"),
 }
 
+enum class ShortsTitleMode(val storageId: String, val title: String, val description: String) {
+    ONGOING("ongoing", "Онгоинги", "Тайтлы, которые сейчас выходят."),
+    BEST("best", "Лучшее", "Тайтлы с высокими оценками в каталоге."),
+    RANDOM("random", "Случайное", "Случайные тайтлы из каталога, не только из истории."),
+}
+
 const val DEFAULT_CAPTION_HEIGHT = 8
 
 enum class ExtensionInstallerMode(val title: String, val description: String) {
@@ -139,6 +145,9 @@ data class AppSettings(
     val shortsCropZoom: Float = 1f,
     /** Requested Shorts length, in seconds. Supported values are 30, 60, 120 and 300. */
     val shortsDurationSeconds: Int = 60,
+    val shortsTitleMode: ShortsTitleMode = ShortsTitleMode.RANDOM,
+    /** The Shorts catalogue filter is independent of the home feed. Its listing comes from Shorts title mode. */
+    val shortsFilter: app.hikari.catalog.CatalogFilter = app.hikari.catalog.CatalogFilter(),
     /** Extend the current video frame's colours into the empty areas around a Short. */
     val shortsAmbientLight: Boolean = false,
     val shortsCaptionModel: String = "off",
@@ -327,6 +336,8 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
         val resizeMode = intPreferencesKey("resize_mode")
         val shortsCropZoom = floatPreferencesKey("shorts_crop_zoom")
         val shortsDurationSeconds = intPreferencesKey("shorts_duration_seconds")
+        val shortsTitleMode = stringPreferencesKey("shorts_title_mode")
+        val shortsFilter = stringPreferencesKey("shorts_filter")
         // Preserve the user's existing Shorts background preference on upgrade.
         val shortsAmbientLight = booleanPreferencesKey("shorts_blend_background")
         val shortsCaptionModel = stringPreferencesKey("shorts_caption_model")
@@ -479,6 +490,9 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
             shortsCropZoom = this[K.shortsCropZoom]?.takeIf { it.isFinite() }?.coerceIn(1f, 1.6f) ?: d.shortsCropZoom,
             shortsDurationSeconds = this[K.shortsDurationSeconds]
                 ?.takeIf { it in SHORTS_LENGTHS_SECONDS } ?: d.shortsDurationSeconds,
+            shortsTitleMode = ShortsTitleMode.entries.firstOrNull { it.storageId == this[K.shortsTitleMode] }
+                ?: d.shortsTitleMode,
+            shortsFilter = decodeShortsFilter(this[K.shortsFilter]),
             shortsAmbientLight = this[K.shortsAmbientLight] ?: d.shortsAmbientLight,
             shortsCaptionModel = this[K.shortsCaptionModel] ?: d.shortsCaptionModel,
             shortsCaptionStyle = ShortsCaptionStyle.entries.firstOrNull { it.name == this[K.shortsCaptionStyle] }
@@ -508,9 +522,7 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
             homeFilter = this[K.homeFilter]?.let { v ->
                 runCatching { json.decodeFromString<app.hikari.catalog.CatalogFilter>(v) }.getOrNull()
             } ?: d.homeFilter,
-            network = this[K.network]?.let { v ->
-                runCatching { json.decodeFromString<app.hikari.net.NetSettings>(v) }.getOrNull()
-            } ?: d.network,
+            network = decodeNetwork(this[K.network]),
             showSourcesTab = this[K.sourcesTab] ?: d.showSourcesTab,
             searchInSources = this[K.searchInSources] ?: d.searchInSources,
             moduleLibraryUrl = this[K.moduleLibrary]?.takeIf { it.isNotBlank() },
@@ -714,6 +726,34 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     fun setShortsDurationSeconds(v: Int) = edit {
         it[K.shortsDurationSeconds] = v.takeIf { it in SHORTS_LENGTHS_SECONDS } ?: 60
     }
+    fun setShortsTitleMode(v: ShortsTitleMode) = edit { it[K.shortsTitleMode] = v.storageId }
+
+    private fun normalizeShortsFilter(v: app.hikari.catalog.CatalogFilter): app.hikari.catalog.CatalogFilter =
+        v.applied().copy(listing = app.hikari.catalog.CatalogListing.ONGOING)
+
+    private fun decodeShortsFilter(saved: String?): app.hikari.catalog.CatalogFilter =
+        saved?.let { runCatching { normalizeShortsFilter(json.decodeFromString<app.hikari.catalog.CatalogFilter>(it)) }.getOrNull() }
+            ?: app.hikari.catalog.CatalogFilter()
+
+    fun setShortsFilter(filter: app.hikari.catalog.CatalogFilter) = edit {
+        it[K.shortsFilter] = json.encodeToString(normalizeShortsFilter(filter))
+    }
+
+    /** Apply a complete gear draft once, without an intermediate feed using the old mode or filters. */
+    fun setShortsFeedPrefs(mode: ShortsTitleMode, filter: app.hikari.catalog.CatalogFilter) = edit {
+        it[K.shortsTitleMode] = mode.storageId
+        it[K.shortsFilter] = json.encodeToString(normalizeShortsFilter(filter))
+    }
+
+    /** Include a quick genre and remove its opposite; don't overwrite other edits with an old snapshot. */
+    fun toggleShortsGenre(id: Int) = edit {
+        if (app.hikari.catalog.CatalogGenres.title(id) == null) return@edit
+        val f = decodeShortsFilter(it[K.shortsFilter])
+        val next = if (id in f.genres) f.copy(genres = f.genres - id)
+        else f.copy(genres = f.genres + id, excludedGenres = f.excludedGenres - id)
+        it[K.shortsFilter] = json.encodeToString(next)
+    }
+
     fun setShortsAmbientLight(v: Boolean) = edit { it[K.shortsAmbientLight] = v }
     suspend fun setShortsCaptionModel(value: String) = editNow { it[K.shortsCaptionModel] = value }
     fun setShortsCaptionStyle(value: ShortsCaptionStyle) = edit { it[K.shortsCaptionStyle] = value.name }
@@ -733,7 +773,16 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
     fun setSearchGrouped(v: Boolean) = edit { it[K.searchGrouped] = v }
     fun setShikimoriMirror(v: String) = edit { it[K.mirror] = v }
     fun setHomeFilter(v: app.hikari.catalog.CatalogFilter) = edit { it[K.homeFilter] = json.encodeToString(v) }
+    private fun decodeNetwork(saved: String?): app.hikari.net.NetSettings =
+        saved?.let { runCatching { json.decodeFromString<app.hikari.net.NetSettings>(it) }.getOrNull() }
+            ?: app.hikari.net.NetSettings()
+
     fun setNetwork(v: app.hikari.net.NetSettings) = edit { it[K.network] = json.encodeToString(v) }
+
+    /** Merge a single settings action into the latest disk state, never an old UI snapshot. */
+    fun updateNetwork(change: (app.hikari.net.NetSettings) -> app.hikari.net.NetSettings) = edit {
+        it[K.network] = json.encodeToString(change(decodeNetwork(it[K.network])))
+    }
     fun setShowSourcesTab(v: Boolean) = edit { it[K.sourcesTab] = v }
     fun setSearchInSources(v: Boolean) = edit { it[K.searchInSources] = v }
     fun setModuleLibraryUrl(v: String?) = edit { if (v.isNullOrBlank()) it.remove(K.moduleLibrary) else it[K.moduleLibrary] = v }

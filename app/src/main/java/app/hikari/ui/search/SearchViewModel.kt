@@ -1,5 +1,6 @@
 package app.hikari.ui.search
 
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import android.graphics.drawable.Drawable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -275,7 +276,7 @@ class SearchViewModel(
                     val result = semaphore.withPermit {
                         val started = System.currentTimeMillis()
                         try {
-                            val page = withTimeout(SEARCH_TIMEOUT_MS) { source.getSearchAnime(1, q, source.getFilterList()) }
+                            val page = withTimeout(SEARCH_TIMEOUT_MS) { SourceRequestScope.withSource(source.id) { source.getSearchAnime(1, q, source.getFilterList()) } }
                             ResultState.Success(page.animes.filter { !it.safeTitle().isNullOrBlank() })
                         } catch (e: TimeoutCancellationException) {
                             Diag.w(TAG, "${source.name}: нет ответа за ${SEARCH_TIMEOUT_MS / 1000} с")

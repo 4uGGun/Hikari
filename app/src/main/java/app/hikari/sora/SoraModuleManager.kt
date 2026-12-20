@@ -36,7 +36,10 @@ class SoraModuleManager(
     private val scope: CoroutineScope,
     private val browser: SoraBrowser?,
     private val dir: File = File(context.filesDir, "sora"),
+    private val clientForSource: (Long) -> OkHttpClient = { baseClient },
+    private val webViewAllowed: (Long) -> Boolean = { true },
 ) {
+    // Module manifests, updates and repository downloads have no playback source identity.
     val http = SoraHttp(baseClient)
     private val index = File(dir, "modules.json")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -136,8 +139,15 @@ class SoraModuleManager(
         }
         wanted.values.map { m ->
             live.getOrPut(m.id) {
-                val runtime = SoraRuntime(m.manifest.sourceName, { scriptFile(m.id).readText() }, http, browser)
-                m to SoraSource(m, runtime, http)
+                // This is the identity exposed by SoraSource.id, even across a module update.
+                // The same scoped client supplies script fetch() and non-async HTML requests.
+                val sourceId = m.id
+                val moduleHttp = SoraHttp(clientForSource(sourceId))
+                val runtime = SoraRuntime(
+                    m.manifest.sourceName, { scriptFile(sourceId).readText() }, moduleHttp, browser,
+                    browserRouteAllowed = { webViewAllowed(sourceId) },
+                )
+                m to SoraSource(m, runtime, moduleHttp)
             }.second
         }.sortedBy { it.name.lowercase() }
     }

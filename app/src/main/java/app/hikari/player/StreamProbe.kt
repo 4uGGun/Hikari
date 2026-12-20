@@ -5,6 +5,11 @@
 package app.hikari.player
 
 import androidx.media3.common.MimeTypes
+import app.hikari.net.SourceRouteChanged
+import app.hikari.net.SourceTunnelUnavailable
+import app.hikari.net.SourceNetworkUnsupported
+import app.hikari.sources.HikariRestrictedRouteException
+import app.hikari.ui.player.PlaybackProblem
 import eu.kanade.tachiyomi.network.await
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +63,13 @@ object StreamProbe {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            fallback
+            when {
+                generateSequence(e) { it.cause }.any { it is SourceTunnelUnavailable } -> Result.Broken(PlaybackProblem.TunnelUnavailable.message)
+                generateSequence(e) { it.cause }.any { it is SourceRouteChanged } -> Result.Broken(PlaybackProblem.RouteChanged.message)
+                generateSequence(e) { it.cause }.any { it is SourceNetworkUnsupported || it is HikariRestrictedRouteException } ->
+                    Result.Broken(PlaybackProblem.SourceMediaRouting.message)
+                else -> fallback
+            }
         }
     }
 

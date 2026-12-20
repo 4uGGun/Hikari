@@ -48,6 +48,7 @@ class Tunnel(
     val state: StateFlow<TunnelState> = _state.asStateFlow()
 
     private var config: String? = null
+    private var configEpoch = 0L
     private var job: Job? = null
 
     @Volatile private var process: Process? = null
@@ -59,6 +60,7 @@ class Tunnel(
     fun apply(text: String?) {
         if (text == config) return
         config = text
+        val owner = ++configEpoch
         job?.cancel()
         kill()
         if (text == null) {
@@ -66,7 +68,7 @@ class Tunnel(
             return
         }
         _state.value = TunnelState.Starting
-        job = scope.launch(Dispatchers.IO) { keepRunning(text) }
+        job = scope.launch(Dispatchers.IO) { keepRunning(text, owner) }
     }
 
     /** The port of the tunnel's proxy; while it starts, waits up to [waitMs] for it. Null — no tunnel to use. */
@@ -76,6 +78,27 @@ class Tunnel(
         return runBlocking {
             withTimeoutOrNull(waitMs) { state.first { it != TunnelState.Starting } } as? TunnelState.Running
         }?.port
+    }
+
+    /** A selected source must never use a port left over from a previous configuration. */
+    @Synchronized
+    internal fun runningPortFor(expected: String): Int? =
+        if (config == expected) (state.value as? TunnelState.Running)?.port else null
+
+    internal fun portFor(expected: String): Int? {
+        val owner = synchronized(this) {
+            if (config != expected) return null
+            runningPortFor(expected)?.let { return it }
+            if (state.value != TunnelState.Starting) return null
+            configEpoch
+        }
+        port()
+        return synchronized(this) { if (owner == configEpoch) runningPortFor(expected) else null }
+    }
+
+    @Synchronized
+    private fun publish(owner: Long, status: TunnelState) {
+        if (owner == configEpoch) _state.value = status
     }
 
     /** A new key pair for WireGuard: (private, public) in base64. */
@@ -88,30 +111,30 @@ class Tunnel(
         parts[0] to parts[1]
     }
 
-    private suspend fun keepRunning(text: String) {
+    private suspend fun keepRunning(text: String, owner: Long) {
         var pause = 1_000L
         while (currentCoroutineContext().isActive) {
             val failure = try {
-                runOnce(text)
+                runOnce(text, owner)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IllegalArgumentException) {
-                _state.value = TunnelState.Failed(e.message ?: "Неверная конфигурация", fatal = true)
+                publish(owner, TunnelState.Failed(e.message ?: "Неверная конфигурация", fatal = true))
                 return
             } catch (e: Throwable) {
                 e.message ?: e.toString()
             }
             if (!currentCoroutineContext().isActive) return
             Diag.w(TAG, "Туннель: $failure")
-            _state.value = TunnelState.Failed(failure)
+            publish(owner, TunnelState.Failed(failure))
             delay(pause)
             pause = (pause * 2).coerceAtMost(30_000)
-            _state.value = TunnelState.Starting
+            publish(owner, TunnelState.Starting)
         }
     }
 
     /** Runs the program once; returns why it stopped. */
-    private fun runOnce(text: String): String {
+    private fun runOnce(text: String, owner: Long): String {
         val wg = WgConfig.parse(text)
         val uapi = wg.uapi { host -> if (WgConfig.isIp(host)) host else resolve(host) }
         val p = ProcessBuilder(
@@ -121,7 +144,14 @@ class Tunnel(
             "-dns", wg.dns.joinToString(","),
             "-mtu", wg.mtu.toString(),
         ).start()
-        process = p
+        synchronized(this) {
+            if (owner != configEpoch) {
+                runCatching { p.outputStream.close() }
+                p.destroy()
+                return "Настройки туннеля изменились"
+            }
+            process = p
+        }
         val errors = ArrayDeque<String>()
         Thread {
             runCatching {
@@ -145,18 +175,18 @@ class Tunnel(
             when (word) {
                 "ready" -> {
                     port = rest.toIntOrNull()
-                    port?.let { _state.value = TunnelState.Running(it) }
+                    port?.let { publish(owner, TunnelState.Running(it)) }
                     Diag.i(TAG, "Туннель запущен" + if (wg.isAmnezia) " (AmneziaWG)" else "")
                 }
                 "handshake" -> {
                     val at = rest.toLongOrNull()
-                    port?.let { _state.value = TunnelState.Running(it, at) }
+                    port?.let { publish(owner, TunnelState.Running(it, at)) }
                 }
                 "error" -> reported = rest
             }
         }
         val code = runCatching { p.waitFor() }.getOrDefault(-1)
-        process = null
+        synchronized(this) { if (process === p) process = null }
         val tail = synchronized(errors) { errors.lastOrNull() }
         return reported ?: tail ?: "туннель остановился (код $code)"
     }

@@ -12,16 +12,18 @@ import kotlin.random.Random
 
 class ShortsFeedTest {
     @Test
-    fun pinned_sources_are_ordered_by_user_priority_before_other_sources() {
+    fun pinned_sources_do_not_cluster_unrelated_titles_at_the_top() {
         val candidates = listOf(
             ShortsCandidate(sourceId = 20, animeId = 2, episodeId = 21, titleId = 200),
             ShortsCandidate(sourceId = 10, animeId = 1, episodeId = 11, titleId = 100),
             ShortsCandidate(sourceId = 30, animeId = 3, episodeId = 31, titleId = 300),
         )
 
-        val ordered = ShortsFeed.orderCandidates(candidates, pinnedSourceIds = listOf(10, 20), random = Random(4))
-
-        assertEquals(listOf(10L, 20L, 30L), ordered.map { it.sourceId })
+        val firsts = (1..25).map { seed ->
+            ShortsFeed.orderCandidates(candidates, pinnedSourceIds = listOf(10, 20), random = Random(seed))
+                .first().sourceId
+        }
+        assertEquals(setOf(10L, 20L, 30L), firsts.toSet())
     }
 
     @Test
@@ -73,8 +75,17 @@ class ShortsFeedTest {
         val ordered = ShortsFeed.orderCandidates(candidates, pinnedSourceIds = listOf(1, 2), random = Random(0))
 
         assertEquals(2, ordered.size)
-        assertEquals(10L, ordered.first().animeId)
+        assertEquals(10L, ordered.single { it.titleId == 100L }.animeId)
         assertEquals(setOf(100L, 200L), ordered.map { it.titleId }.toSet())
+    }
+
+    @Test
+    fun catalogue_identity_deduplicates_distinct_cached_copies_and_avoids_boundary_repeat() {
+        val first = ShortsEpisode(animeId = 1, episodeId = 10, libraryAnimeId = 101, catalogMalId = 11)
+        val duplicate = ShortsEpisode(animeId = 2, episodeId = 20, libraryAnimeId = 202, catalogMalId = 11)
+        val different = ShortsEpisode(animeId = 3, episodeId = 30, libraryAnimeId = 303, catalogMalId = 33)
+        val actual = ShortsFeed.nextCycle(listOf(first, duplicate, different), 202, Random(2), previousCatalogId = 11)
+        assertEquals(listOf(different, first), actual)
     }
 
     @Test

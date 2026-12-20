@@ -14,8 +14,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.net.Inet4Address
 import java.util.concurrent.Executor
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * «Настройки → Сеть» at work: the DNS, the proxy and the tunnel of every client of the app (they all come from
@@ -36,8 +38,38 @@ class NetworkSetup(
     val systemVpnActive = observeSystemVpn(context, scope)
     private val effectiveSettings = { settings().forSystemVpn(systemVpnActive.value) }
 
-    val proxySelector = AppProxySelector(effectiveSettings) { tunnel.port() }
+    val proxySelector = AppProxySelector(effectiveSettings) { tunnel.portFor(effectiveSettings().tunnelConfig) }
     val proxyAuthenticator = AppProxyAuthenticator(effectiveSettings)
+
+    private val sourceBindings = ConcurrentHashMap<Long, SourceRouteBinding>()
+
+    internal fun bindSource(base: OkHttpClient, sourceId: Long): OkHttpClient =
+        sourceBindings.computeIfAbsent(sourceId) {
+            SourceRouteBinding(effectiveSettings,
+                { tunnel.runningPortFor(effectiveSettings().tunnelConfig) }, it,
+                waitForTunnelPort = { tunnel.portFor(effectiveSettings().tunnelConfig) })
+        }.bind(base)
+
+    internal fun filteredSourceRouting(): Boolean = effectiveSettings().filteredTunnel
+
+    internal fun requiresSourceTunnel(sourceId: Long): Boolean =
+        effectiveSettings().let { it.filteredTunnel && it.allowsTunnelFor(sourceId) }
+
+    /** Android WebView and TorrServer each have one process-wide route, not a per-source route. */
+    internal fun sourceWebViewAllowed(@Suppress("UNUSED_PARAMETER") sourceId: Long): Boolean =
+        !effectiveSettings().filteredTunnel
+
+    internal fun sourceTorrentAllowed(@Suppress("UNUSED_PARAMETER") sourceId: Long?): Boolean =
+        !effectiveSettings().filteredTunnel
+
+    /** .hikari intentionally has separate, public-address-only DNS/HTTPS policy.
+     * It is not in the supported source set and must not be sent over an unverified remote resolver.
+     * The blacklist's implicit default only covers supported source kinds. */
+    internal fun restrictedSourceAllowed(sourceId: Long): Boolean {
+        val s = effectiveSettings()
+        return !s.filteredTunnel || s.tunnelSourceMode != TunnelSourceMode.INCLUDE ||
+            sourceId !in s.tunnelSourceIds
+    }
 
     /**
      * The proxy the built-in TorrServer goes through, as its ProxyURL wants it («socks5://127.0.0.1:41000»); null —
@@ -59,20 +91,30 @@ class NetworkSetup(
 
     /** Follows the settings: starts and stops the tunnel, drops the connections made the old way. */
     fun start(network: NetworkHelper, changes: Flow<NetSettings>) {
-        AppProxyAuthenticator.installSocks(effectiveSettings)
+        AppProxyAuthenticator.installSocks(effectiveSettings) { (tunnel.state.value as? TunnelState.Running)?.port }
         scope.launch {
+            var previous: Triple<NetSettings, Int?, Boolean>? = null
             var wasUsingAppRoute = false
             // A new handshake is not a change: only the tunnel coming up (or going) is.
             val tunnelPort = tunnel.state.map { (it as? TunnelState.Running)?.port }.distinctUntilChanged()
             combine(changes.distinctUntilChanged(), tunnelPort, systemVpnActive, ::Triple).collect { (saved, port, vpn) ->
                 val s = saved.forSystemVpn(vpn)
+                val route = Triple(s, port, vpn)
+                val before = previous
+                previous = route
+                // Cancel old-policy requests before reconfiguring their route. Bringing up the
+                // first tunnel port is not a filter change; admitted reads waiting for it can continue.
+                if (before != null && (before.first != s || before.third != vpn ||
+                    before.second != null && before.second != port)) {
+                    sourceBindings.values.forEach(SourceRouteBinding::invalidate)
+                }
                 tunnel.apply(s.tunnelConfig.takeIf { s.tunnelActive })
                 if (vpn && wasUsingAppRoute) network.cancelCalls()
                 wasUsingAppRoute = s.tunnelActive || s.proxyActive
                 dns.clear()
                 network.evictConnections()
                 val rule = when {
-                    s.tunnelActive -> port?.let { "127.0.0.1:$it" }
+                    s.tunnelActive -> "127.0.0.1:" + (tunnel.runningPortFor(s.tunnelConfig) ?: 9)
                     s.proxyActive && s.proxy == ProxyKind.HTTP -> "${s.proxyHost.trim()}:${s.proxyPort}"
                     s.proxyActive -> "socks5://${s.proxyHost.trim()}:${s.proxyPort}"
                     else -> null

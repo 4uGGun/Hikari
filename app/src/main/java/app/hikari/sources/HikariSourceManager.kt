@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import okhttp3.Interceptor
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
@@ -33,6 +34,8 @@ class HikariSourceManager internal constructor(
     private val webUserAgent: () -> String? = { null },
     /** Builds the Cloudflare bypass interceptor over the package's browser profiles; null - no bypass (tests). */
     private val cloudflareBypass: ((HikariSessions) -> HikariCloudflareBypass)? = null,
+    private val restrictedSourceAllowed: (Long) -> Boolean = { true },
+    private val webViewAllowed: (Long) -> Boolean = { true },
 ) {
     class Pending internal constructor(val manifest: HikariManifest, internal val bytes: ByteArray)
     data class Installed(
@@ -200,8 +203,9 @@ class HikariSourceManager internal constructor(
         val metadata = Installed(pkg.manifest, enabled)
         val overrides = MutableStateFlow(saved)
         if (!enabled) return Live(metadata, null, null, overrides)
-        val network = HikariNetwork(pkg.manifest.domains.toSet())
-        val sessions = HikariSessions(pkg.manifest.sourceId)
+        val sourceId = pkg.manifest.sourceId
+        val network = HikariNetwork(pkg.manifest.domains.toSet()) { restrictedSourceAllowed(sourceId) }
+        val sessions = HikariSessions(sourceId) { webViewAllowed(sourceId) }
         val login = pkg.manifest.loginUrl?.let { url ->
             runCatching { network.requireUrl(url) }
                 .onFailure { Diag.w(TAG, "Некорректный адрес входа источника", it) }
@@ -219,7 +223,13 @@ class HikariSourceManager internal constructor(
             cookies = sessions,
             sessionDiagnostics = login?.let { HikariSessionDiagnostics(it.host) { message -> Diag.w(TAG, message) } },
             loginUserAgent = webUserAgent()?.takeIf { it.isNotBlank() }?.let { HikariLoginUserAgent(sessions::has, it) },
-            cloudflareBypass = bypass,
+            // The profile can supply cookies to the safe HTTP client without opening a
+            // browser. Do not start a global WebView check for a split source route.
+            cloudflareBypass = bypass?.let { check ->
+                Interceptor { chain ->
+                    if (sessions.isWebViewAllowed()) check.intercept(chain) else chain.proceed(chain.request())
+                }
+            },
         )
         // Keep individual exchanges short, but include the browser check in the total call budget.
         val httpClient = client.newBuilder()

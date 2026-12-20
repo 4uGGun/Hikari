@@ -17,6 +17,7 @@ internal class HikariWebSession private constructor(
     val profileName: String,
     val host: String,
     val cookies: CookieManager,
+    private val webViewAllowed: () -> Boolean,
 ) : CookieJar {
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         if (!matches(url)) return emptyList()
@@ -32,7 +33,9 @@ internal class HikariWebSession private constructor(
         cookies.filter { it.domain == host }.forEach { this.cookies.setCookie(url.toString(), it.toString()) }
     }
 
-    fun allowsNavigation(url: String): Boolean = url.toHttpUrlOrNull()?.let(::matches) == true
+    fun isRouteAllowed(): Boolean = webViewAllowed()
+
+    fun allowsNavigation(url: String): Boolean = isRouteAllowed() && url.toHttpUrlOrNull()?.let(::matches) == true
 
     /** Whether the profile already holds a cookie with this name for the host (the value is not read out). */
     fun hasCookie(url: HttpUrl, name: String): Boolean =
@@ -93,12 +96,12 @@ internal class HikariWebSession private constructor(
 
     companion object {
         /** Called on the main thread. An unsupported WebView must never fall back to shared cookies. */
-        fun open(sourceId: Long, url: HttpUrl): HikariWebSession? {
+        fun open(sourceId: Long, url: HttpUrl, webViewAllowed: () -> Boolean = { true }): HikariWebSession? {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
             val digest = MessageDigest.getInstance("SHA-256").digest(url.host.toByteArray(Charsets.UTF_8))
             val name = "hikari-source-$sourceId-" + digest.take(12).joinToString("") { "%02x".format(it.toInt() and 255) }
             val cookies = ProfileStore.getInstance().getOrCreateProfile(name).cookieManager
-            return HikariWebSession(name, url.host, cookies)
+            return HikariWebSession(name, url.host, cookies, webViewAllowed)
         }
     }
 }

@@ -11,8 +11,11 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import app.hikari.AppContainer
 import app.hikari.catalog.Shikimori
+import app.hikari.catalog.CatalogFilter
 import app.hikari.data.db.CategoryEntity
 import app.hikari.data.ShortsCaptionStyle
+import app.hikari.data.ShortsTitleMode
+import app.hikari.player.feedTitleKey
 import kotlinx.coroutines.yield
 import app.hikari.data.toSEpisode
 import app.hikari.player.HikariRenderersFactory
@@ -45,6 +48,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -87,6 +91,7 @@ internal data class ShortsSessionState(
     val prepared: Map<Int, ShortsPreparedClip> = emptyMap(),
     val preparing: Set<Int> = emptySet(),
     val failed: Set<Int> = emptySet(),
+    val feedNotice: String? = null,
 ) {
     // Stable source indices keep preloaded players and saved positions attached to the right clip.
     fun visibleIndices() = episodes.indices.filterNot { it in failed }
@@ -106,6 +111,7 @@ internal class ShortsSession(context: Context, private val container: AppContain
     val state: StateFlow<ShortsSessionState> = stateFlow.asStateFlow()
     val settings get() = container.settings.state
     val models get() = container.shortsModels
+    val filterLists by lazy { container.library.categoryDao.observeAll() }
     val captions by lazy { ShortsCaptions(context, container, state) }
 
     private var preloader: ShortsPreloader? = null
@@ -114,6 +120,13 @@ internal class ShortsSession(context: Context, private val container: AppContain
     private var clipLengthSeconds = container.settings.current.shortsDurationSeconds
     private var durationChangeJob: Job? = null
     private var startJob: Job? = null
+    private data class FeedSettings(val mode: ShortsTitleMode, val filter: CatalogFilter)
+    private var feedSettings: FeedSettings? = null
+    private val quickPrefsPlayback = ShortsQuickPrefsPlayback()
+    private val catalogLoads = mutableListOf<Job>()
+    private var refillJob: Job? = null
+    private var lastRefillAtMs = -REFILL_COOLDOWN_MS
+    private val seenCatalogIds = mutableSetOf<Long>()
     var generation = 0
         private set
     private val requests = mutableMapOf<Int, Deferred<ShortsPreparedClip?>>()
@@ -136,7 +149,7 @@ internal class ShortsSession(context: Context, private val container: AppContain
         val episode = state.episodes.getOrNull(index) ?: return
         if (index in state.failed) return
         preloader?.discard(index)
-        if (index == state.players?.activeIndex) setPlaying(false)
+        if (index == state.players?.activeIndex) setPlaybackWanted(false)
         // Prevent an endless loop through the same unavailable episodes when the pool is small.
         feedPool = feedPool.filterNot { it.episodeId == episode.episodeId }
         feedCycle = feedCycle.drop(feedCycleOffset).filterNot { it.episodeId == episode.episodeId }
@@ -154,30 +167,48 @@ internal class ShortsSession(context: Context, private val container: AppContain
     }
 
     fun retryFeed() {
-        release()
+        releaseFeed()
         start()
     }
 
     fun start() {
-        if (started) return
+        val current = container.settings.current
+        val selected = FeedSettings(current.shortsTitleMode, current.shortsFilter)
+        if (started && feedSettings == selected) return
+        catalogLoads.removeAll { it.isCompleted }
+        val drainingLoads = catalogLoads.toList()
+        if (started) releaseFeed()
         started = true
+        feedSettings = selected
         generation++
+        val runId = generation
         clipLengthSeconds = container.settings.current.shortsDurationSeconds
         startJob = scope.launch {
             try {
+                // A canceled IO read may still be unwinding. Don't overlap with its replacement.
+                drainingLoads.joinAll()
                 initializePlayers()
-                val episodes = ShortsFeed.candidates(container)
-                feedPool = episodes
+                val batch = ShortsFeed.load(container, mode = selected.mode, filter = selected.filter)
+                if (runId != generation || !started) return@launch
+                feedPool = batch.episodes
+                seenCatalogIds += batch.episodes.mapNotNull { it.catalogMalId }
                 feedCycle = emptyList()
                 feedCycleOffset = 0
-                stateFlow.update { it.copy(episodes = episodes, loading = false) }
+                stateFlow.update { it.copy(episodes = batch.episodes, loading = false, feedNotice = batch.fallbackNotice) }
                 prefetchAhead(-1)
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Throwable) {
-                stateFlow.update { it.copy(loading = false) }
+            } catch (_: Exception) {
+                if (runId == generation && started) stateFlow.update {
+                    it.copy(loading = false, feedNotice = "Не удалось загрузить подборку.")
+                }
             }
-        }
+        }.also(::trackCatalogLoad)
+    }
+
+    private fun trackCatalogLoad(job: Job) {
+        catalogLoads.removeAll { it.isCompleted }
+        if (!job.isCompleted) catalogLoads += job
     }
 
     private fun initializePlayers() {
@@ -209,7 +240,10 @@ internal class ShortsSession(context: Context, private val container: AppContain
         selectedIndex = index
         val state = stateFlow.value
         val missing = ShortsFeed.QUEUE_SIZE - state.ahead(index).size
-        if (missing > 0) ensureInfiniteTail(state.episodes.lastIndex + missing)
+        if (missing > 0) {
+            refillCatalog()
+            ensureInfiniteTail(state.episodes.lastIndex + missing)
+        }
         val ahead = stateFlow.value.ahead(index)
         val wanted = listOfNotNull(index.takeIf { it >= 0 }) + ahead
         for (old in requests.keys.filter { it !in wanted }) requests.remove(old)?.cancel()
@@ -323,14 +357,46 @@ internal class ShortsSession(context: Context, private val container: AppContain
         val episodes = currentEpisodes.toMutableList()
         while (episodes.lastIndex < lastIndex) {
             if (feedCycleOffset >= feedCycle.size) {
-                val previous = episodes.lastOrNull()?.libraryAnimeId
-                feedCycle = ShortsFeed.nextCycle(feedPool, previous)
+                val previous = episodes.lastOrNull()
+                feedCycle = ShortsFeed.nextCycle(feedPool, previous?.libraryAnimeId, previousCatalogId = previous?.catalogMalId)
                 feedCycleOffset = 0
             }
             val next = feedCycle.getOrNull(feedCycleOffset++) ?: break
             episodes += next
         }
         if (episodes.size != currentEpisodes.size) stateFlow.update { it.copy(episodes = episodes) }
+    }
+
+    private fun refillCatalog() {
+        val selected = feedSettings ?: return
+        val state = stateFlow.value
+        if (!foreground || selectedIndex < 0 || state.loading || refillJob?.isActive == true ||
+            seenCatalogIds.size >= MAX_CATALOG_TITLES
+        ) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastRefillAtMs < REFILL_COOLDOWN_MS) return
+        lastRefillAtMs = now
+        val runId = generation
+        val excluded = seenCatalogIds.toSet()
+        refillJob = scope.launch {
+            val fresh = try {
+                ShortsFeed.load(container, mode = selected.mode, filter = selected.filter,
+                    excludedMalIds = excluded, onlyNew = true).episodes
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (!started || runId != generation || feedSettings != selected) return@launch
+            val known = feedPool.mapTo(mutableSetOf(), ShortsEpisode::feedTitleKey)
+            val added = fresh.filter { known.add(it.feedTitleKey()) }.take(MAX_CATALOG_TITLES - seenCatalogIds.size)
+            if (added.isNotEmpty()) {
+                seenCatalogIds += added.mapNotNull { it.catalogMalId }
+                feedPool = (feedPool + added).takeLast(MAX_CATALOG_TITLES)
+                stateFlow.update { it.copy(episodes = it.episodes + added, feedNotice = null) }
+                prefetchAhead(selectedIndex)
+            }
+        }.also(::trackCatalogLoad)
     }
 
     private fun bufferAhead(prepared: ShortsPreparedClip, source: MediaSource? = null) {
@@ -369,6 +435,21 @@ internal class ShortsSession(context: Context, private val container: AppContain
 
     fun setAmbientLight(value: Boolean) {
         container.settings.setShortsAmbientLight(value)
+    }
+
+    fun setFeedPrefs(mode: ShortsTitleMode, filter: CatalogFilter) {
+        val current = container.settings.current
+        if (mode == current.shortsTitleMode && filter == current.shortsFilter) return
+        quickPrefsPlayback.replacementRequested(player?.playWhenReady == true || resumeAfterForeground)
+        container.settings.setShortsFeedPrefs(mode, filter)
+    }
+
+    fun setQuickPrefsOpen(open: Boolean, resumePrevious: Boolean = true) {
+        if (open) {
+            quickPrefsPlayback.open()
+        } else if (quickPrefsPlayback.close(resumePrevious) && (players?.activeIndex ?: -1) >= 0) {
+            setPlaybackWanted(true)
+        }
     }
 
     fun setClipLengthSeconds(value: Int) {
@@ -445,7 +526,7 @@ internal class ShortsSession(context: Context, private val container: AppContain
             players?.standby?.pause()
         }
         if (started) prefetchAhead(selectedIndex)
-        if (value && resumeAfterForeground) {
+        if (value && resumeAfterForeground && quickPrefsPlayback.mayAutoplay) {
             player?.play()
         }
         if (value) resumeAfterForeground = false
@@ -487,13 +568,18 @@ internal class ShortsSession(context: Context, private val container: AppContain
         currentIndex = prepared.index
         stateFlow.update { it.copy(players = next) }
         next.active.volume = 1f
-        next.active.playWhenReady = foreground
-        resumeAfterForeground = !foreground
+        next.active.playWhenReady = foreground && quickPrefsPlayback.mayAutoplay
+        resumeAfterForeground = !foreground && quickPrefsPlayback.mayAutoplay
         // A reverse swipe can free the old standby, which is still within the next five.
         prefetchAhead(currentIndex)
     }
 
     fun setPlaying(playing: Boolean) {
+        quickPrefsPlayback.userTookControl()
+        setPlaybackWanted(playing)
+    }
+
+    private fun setPlaybackWanted(playing: Boolean) {
         resumeAfterForeground = playing && !foreground
         if (playing && foreground) player?.play() else player?.pause()
     }
@@ -505,10 +591,15 @@ internal class ShortsSession(context: Context, private val container: AppContain
         if (pair.activeIndex >= 0 && pair.active.duration > 0 && pair.activeIndex !in stateFlow.value.failed) {
             episodePositions[pair.activeIndex] = shortsResumePosition(pair.active.currentPosition, pair.active.duration)
         }
-        setPlaying(false)
+        setPlaybackWanted(false)
     }
 
     fun release() {
+        quickPrefsPlayback.reset()
+        releaseFeed()
+    }
+
+    private fun releaseFeed() {
         started = false
         startJob?.cancel()
         startJob = null
@@ -522,6 +613,10 @@ internal class ShortsSession(context: Context, private val container: AppContain
         currentIndex = -1
         resumeAfterForeground = false
         feedPool = emptyList()
+        feedSettings = null
+        refillJob = null
+        lastRefillAtMs = -REFILL_COOLDOWN_MS
+        seenCatalogIds.clear()
         feedCycle = emptyList()
         feedCycleOffset = 0
         episodePositions.clear()
@@ -532,6 +627,8 @@ internal class ShortsSession(context: Context, private val container: AppContain
 
     companion object {
         private const val KIND_TIMEOUT_MS = 7_000L
+        private const val REFILL_COOLDOWN_MS = 30_000L
+        private const val MAX_CATALOG_TITLES = 150
     }
 }
 
@@ -576,7 +673,7 @@ private object ShortsStreamResolver {
             val video = withTimeoutOrNull(18_000L) { VideoResolver.resolve(source, candidate.video) } ?: continue
             if (ShortsFeed.isTorrentReference(video.videoUrl) || TorrServerClient.streamTarget(video.videoUrl) != null) continue
             val headers = VideoResolver.headersFor(source, video)
-            val client = (source as? HikariSource)?.mediaClient ?: container.videoClient
+            val client = (source as? HikariSource)?.mediaClient ?: container.videoClientFor(source.id)
             val probe = StreamProbe.probe(client, video.videoUrl, headers)
             if (probe !is StreamProbe.Result.Playable) continue
             return Playback(
@@ -589,6 +686,7 @@ private object ShortsStreamResolver {
                 videoIndex = candidate.videoIndex,
                 mimeType = probe.mimeType,
                 restrictedClient = (source as? HikariSource)?.mediaClient,
+                mediaSourceId = source.id,
             )
         }
         return null

@@ -33,6 +33,7 @@ internal class HikariCloudflareSolver(
 ) {
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun solve(url: HttpUrl): Boolean = withContext(Dispatchers.Main.immediate) {
+        if (!sessions.isWebViewAllowed()) return@withContext false
         val session = sessions.open(url) ?: return@withContext false
         if (!session.allowsNavigation(url.toString())) return@withContext false
         val userAgent = webUserAgent()?.takeIf { it.isNotBlank() } ?: return@withContext false
@@ -106,7 +107,7 @@ internal class HikariCloudflareSolver(
 
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                         val resource = request.url.toString().toHttpUrlOrNull()
-                        val permitted = resource != null && resource.isHttps && resource.port == 443 &&
+                        val permitted = session.isRouteAllowed() && resource != null && resource.isHttps && resource.port == 443 &&
                             resource.username.isEmpty() && resource.password.isEmpty() &&
                             (resource.host == session.host || resource.host == "challenges.cloudflare.com")
                         val public = permitted && runCatching {
@@ -170,12 +171,14 @@ internal class HikariCloudflareSolver(
                 poll = object : Runnable {
                     override fun run() {
                         if (!continuation.isActive || rendererGone || challengeFailed) return
+                        if (!session.isRouteAllowed()) return finish(false)
                         if (loaded) {
                             val pageGeneration = generation
                             web.evaluateJavascript(PAGE_IS_CHALLENGE) { result ->
                                 if (!continuation.isActive || rendererGone || challengeFailed || !loaded ||
                                     generation != pageGeneration
                                 ) return@evaluateJavascript
+                                if (!session.isRouteAllowed()) return@evaluateJavascript finish(false)
                                 when (result) {
                                     "true" -> challengeFound = true
                                     "false" -> {
@@ -196,8 +199,10 @@ internal class HikariCloudflareSolver(
                         if (continuation.isActive) handler.postDelayed(this, 500L)
                     }
                 }
-                handler.post(poll!!)
-                web.loadUrl(url.toString())
+                if (session.isRouteAllowed()) {
+                    handler.post(poll!!)
+                    web.loadUrl(url.toString())
+                } else finish(false)
             }
         } finally {
             // The caller's timeout/cancellation must still clean up on the main thread.

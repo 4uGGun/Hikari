@@ -1,5 +1,6 @@
 package app.hikari.ui.details
 
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import android.graphics.drawable.Drawable
 import app.hikari.AppContainer
 import app.hikari.catalog.CatalogAnime
@@ -225,7 +226,7 @@ class SourceFinder(private val c: AppContainer, private val scope: CoroutineScop
     private suspend fun searchManual(source: AnimeCatalogueSource, query: String): FoundSource {
         val base = base(source)
         return try {
-            val page = withTimeout(QUERY_TIMEOUT_MS) { source.getSearchAnime(1, query, source.getFilterList()) }
+            val page = withTimeout(QUERY_TIMEOUT_MS) { SourceRequestScope.withSource(source.id) { source.getSearchAnime(1, query, source.getFilterList()) } }
             val found = page.animes.filter { !it.safeTitle().isNullOrBlank() && it.safeUrl() != null }.distinctBy { it.safeUrl() }
             base.copy(loading = false, matches = found.take(MAX_MANUAL))
         } catch (e: TimeoutCancellationException) {
@@ -265,7 +266,7 @@ class SourceFinder(private val c: AppContainer, private val scope: CoroutineScop
         var error: String? = null
         for (query in CatalogMatcher.queries(source.lang, names)) {
             try {
-                suspend fun load() = withTimeout(QUERY_TIMEOUT_MS) { source.getSearchAnime(1, query, source.getFilterList()).animes }
+                suspend fun load() = withTimeout(QUERY_TIMEOUT_MS) { SourceRequestScope.withSource(source.id) { source.getSearchAnime(1, query, source.getFilterList()) }.animes }
                 val page = round?.page(source.id, query, ::load) ?: load()
                 page
                     .filter { !it.safeTitle().isNullOrBlank() && it.safeUrl() != null }

@@ -1,5 +1,6 @@
 package app.hikari.ui.player
 
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import app.hikari.AppContainer
 import app.hikari.catalog.CatalogMatcher
 import app.hikari.catalog.Shikimori
@@ -99,17 +100,17 @@ internal suspend fun includerEntries(
         // Some Aniyomi extensions only return the fetch type in details, on an object without a URL.
         val detail = if (!title.initialized && title.fetchTypeInt() != AnimeEntity.FETCH_SEASONS &&
             source !is HikariSource && source !is SoraSource
-        ) includerAttempt(5_000) { source.getAnimeDetails(title) } else null
+        ) includerAttempt(5_000) { SourceRequestScope.withSource(source.id) { source.getAnimeDetails(title) } } else null
         val seasons = title.fetchTypeInt() == AnimeEntity.FETCH_SEASONS || detail?.fetchTypeInt() == AnimeEntity.FETCH_SEASONS
         val targets = if (seasons) {
-            val list = includerAttempt { source.getSeasonList(title) }
+            val list = includerAttempt { SourceRequestScope.withSource(source.id) { source.getSeasonList(title) } }
             if (list == null) failed = true
             list.orEmpty().filter { CatalogMatcher.matches(it.safeTitle().orEmpty(), keys) }
         } else listOf(title)
         for (target in targets) {
             val url = target.safeUrl()?.takeIf(String::isNotBlank) ?: continue
             if (!seen.add(url)) continue
-            val episodes = includerAttempt { source.getEpisodeList(target) }
+            val episodes = includerAttempt { SourceRequestScope.withSource(source.id) { source.getEpisodeList(target) } }
             if (episodes == null) failed = true else entries += IncluderEntry(url, episodes)
         }
     }

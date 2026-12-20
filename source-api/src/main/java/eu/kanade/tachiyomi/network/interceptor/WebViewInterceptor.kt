@@ -6,6 +6,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Toast
 import eu.kanade.tachiyomi.util.system.DeviceUtil
+import eu.kanade.tachiyomi.network.SourceWebViewRoute
 import eu.kanade.tachiyomi.util.system.WebViewUtil
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
 import eu.kanade.tachiyomi.util.system.toast
@@ -56,6 +57,8 @@ abstract class WebViewInterceptor(
             return response
         }
 
+        if (!sourceWebViewAllowed(request)) return response
+
         if (!WebViewUtil.supportsWebView(context)) {
             launchUI {
                 context.toast("Для этого источника нужен WebView", Toast.LENGTH_LONG)
@@ -81,7 +84,11 @@ abstract class WebViewInterceptor(
         await(30, TimeUnit.SECONDS)
     }
 
+    protected fun sourceWebViewAllowed(request: Request): Boolean =
+        request.tag(SourceWebViewRoute::class.java)?.allowed?.invoke() != false
+
     fun createWebView(request: Request): WebView {
+        if (!sourceWebViewAllowed(request)) throw java.io.IOException("Режим туннеля не поддерживает WebView источника.")
         return WebView(context).apply {
             setDefaultSettings()
             // Avoid sending empty User-Agent, Chromium WebView will reset to default if empty

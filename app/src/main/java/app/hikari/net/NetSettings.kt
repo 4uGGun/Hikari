@@ -16,7 +16,7 @@ data class NetSettings(
     val proxyPort: Int = 1080,
     val proxyUser: String = "",
     val proxyPassword: String = "",
-    /** The tunnel is on: everything of Hikari goes through it. */
+    /** Enable the built-in tunnel. [tunnelSourceMode] limits only identified source requests. */
     val tunnel: Boolean = false,
     /** The tunnel configuration: the text of a WireGuard / AmneziaWG «.conf». */
     val tunnelConfig: String = "",
@@ -26,6 +26,10 @@ data class NetSettings(
     val torrents: Boolean = false,
     /** A Cloudflare "checking your browser" page is solved in an invisible WebView (the FlareSolverr way, built in). */
     val cfBypass: Boolean = true,
+    /** No filtering by default, including settings written before source routing existed. */
+    val tunnelSourceMode: TunnelSourceMode = TunnelSourceMode.ALL,
+    /** Installed source IDs, not names, hosts, or extension URLs. Ignored in [TunnelSourceMode.ALL]. */
+    val tunnelSourceIds: Set<Long> = emptySet(),
 ) {
     val tunnelActive: Boolean get() = tunnel && tunnelConfig.isNotBlank()
     val proxyActive: Boolean get() = !tunnelActive && proxy != ProxyKind.NONE && proxyHost.isNotBlank() && proxyPort in 1..65535
@@ -41,6 +45,12 @@ data class NetSettings(
             DnsProvider.CUSTOM -> customDoh.trim().takeIf { it.startsWith("https://") }
             else -> dns.url
         }
+}
+
+/** Only requests attributed to routable sources use these lists, never system-wide VPN traffic. */
+@Serializable
+enum class TunnelSourceMode {
+    ALL, INCLUDE, EXCLUDE,
 }
 
 /** DNS-over-HTTPS servers: the names are asked over HTTPS, so the provider cannot swap the answer. */

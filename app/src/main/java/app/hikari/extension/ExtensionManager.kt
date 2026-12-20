@@ -166,7 +166,7 @@ class ExtensionManager(
         Diag.i(TAG, "Установка ${ext.name} ${ext.versionName} (${ext.repoName}): ${ext.apkUrl}")
         val tmp = File(context.cacheDir, "ext-download/$pkg.apk").apply { parentFile?.mkdirs() }
         try {
-            network.client.newCall(GET(ext.apkUrl)).awaitSuccess().use { response ->
+            network.genericClient.newCall(GET(ext.apkUrl)).awaitSuccess().use { response ->
                 val body = response.body
                 val total = body.contentLength().takeIf { it > 0 }
                 body.byteStream().use { input ->

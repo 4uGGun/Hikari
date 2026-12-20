@@ -16,6 +16,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
@@ -24,6 +25,7 @@ import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.MediaClock
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.SeekParameters
@@ -58,20 +60,36 @@ internal suspend fun captureCpuSyncFrames(
     if (!plan.canStartAt(startMs) || decodeStartMs !in originMs..startMs ||
         decodeStartMs < plan.decodeStartMs(startMs, MAX_SPARSE_PREROLL_MS))
         throw SyncProbeFailure(SyncProbeIssue.NOT_SEEKABLE)
-    if (plan.shadowMode != null && shadow == null) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
+    if (plan.shadowMode != null && shadow == null ||
+        plan.sequentialDonor && shadow?.policy?.requiresExplicitPause != true
+    ) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
     shadow?.check()
     if (item.localConfiguration?.drmConfiguration != null) throw SyncProbeFailure(SyncProbeIssue.DECODE)
     val result = CompletableDeferred<List<VideoFrame>>()
     val samples = CpuFrameSampling(startMs, plan, retainDetails = onOpeningDetails != null)
-    val packetLimit = if (plan.extendedOpening || plan.shadowMode != null) 2_560 else 1_600
+    val packetLimit = when {
+        // At most the same allowance used by the four independently capped donor fragments.
+        plan.sequentialDonor -> 4 * 2_560
+        plan.extendedOpening || plan.shadowMode != null -> 2_560
+        else -> 1_600
+    }
+    val paced = if (plan.sequentialDonor) SequentialFrameClock() else null
     val allowHevcMain = plan.shadowMode == ShadowFrameMode.SPARSE && shadow?.policy?.requiresExplicitPause == true
     val renderer = CpuFrameRenderer(originMs, samples, deadlineMs, result, packetLimit, shadow,
-        allowHevcMain, requiredVideoHeight)
+        allowHevcMain, requiredVideoHeight, paced)
 
     val beganMs = SystemClock.elapsedRealtime()
     val timeout = deadlineMs - beganMs
     val bufferedWindowMs = (plan.windowMs + (startMs - decodeStartMs)).toInt()
     if (timeout <= 0) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
+    val loadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            if (paced != null) 4_000 else bufferedWindowMs,
+            if (paced != null) 12_000 else bufferedWindowMs, 0, 0,
+        )
+        .setPrioritizeTimeOverSizeThresholds(paced == null)
+        .apply { if (paced != null) setBackBuffer(0, false).setTargetBufferBytes(12 * 1024 * 1024) }
+        .build()
     val player = ExoPlayer.Builder(context, RenderersFactory { _, _, _, _, _ -> arrayOf(renderer) })
         .apply { if (shadow != null || android.os.Looper.myLooper() != android.os.Looper.getMainLooper())
             setLooper(requireNotNull(android.os.Looper.myLooper()))
@@ -85,13 +103,9 @@ internal suspend fun captureCpuSyncFrames(
                 .setExceedRendererCapabilitiesIfNecessary(false)
             setParameters(params)
         })
-        // Its playback clock stays paused while the renderer decodes ahead. Load no more
-        // than the clipped decode span, including the bounded preroll; otherwise a paused
-        // clock can stall the final samples. Existing byte, packet and wall-clock caps still apply.
-        .setLoadControl(DefaultLoadControl.Builder()
-            .setBufferDurationsMs(bufferedWindowMs, bufferedWindowMs, 0, 0)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build())
+        // Short legacy reads can buffer the complete clip. The long donor releases old
+        // compressed segments behind its decoder-driven clock; don't queue a 130-second clip in RAM.
+        .setLoadControl(loadControl)
         .setReleaseTimeoutMs(150)
         .build()
     val frames = try {
@@ -124,6 +138,11 @@ internal suspend fun captureCpuSyncFrames(
                 }
             }
         })
+        if (paced != null) {
+            // No audio/surface or foreground player here. This lets Media3 discard packets
+            // already consumed. The renderer gates clock advancement by actual decoder PTS.
+            player.playWhenReady = true
+        }
         player.setMediaItem(item, decodeStartMs - originMs)
         player.prepare()
         withTimeoutOrNull((deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1)) {
@@ -251,6 +270,7 @@ private class CpuFrameRenderer(
     private val shadow:hikari.syncnet.bg.ShadowGuard?=null,
     private val allowHevcMain: Boolean = false,
     private val requiredVideoHeight: Int? = null,
+    private val sequentialClock: SequentialFrameClock? = null,
 ) : BaseRenderer(C.TRACK_TYPE_VIDEO) {
     private val period = Timeline.Period()
     private val window = Timeline.Window()
@@ -266,7 +286,8 @@ private class CpuFrameRenderer(
     private var mediaFrames = 0
 
     override fun getName() = "HikariCpuFrameProbe"
-    override fun isReady() = result.isCompleted
+    override fun getMediaClock(): MediaClock? = sequentialClock
+    override fun isReady() = result.isCompleted || sequentialClock?.ready == true
     override fun isEnded() = result.isCompleted
 
     override fun supportsFormat(format: Format): Int = RendererCapabilities.create(when {
@@ -282,6 +303,7 @@ private class CpuFrameRenderer(
 
     override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
         if (mediaFrames != 0) result.completeExceptionally(SyncProbeFailure(SyncProbeIssue.NOT_SEEKABLE))
+        sequentialClock?.reset(positionUs)
         discardCodec()
     }
 
@@ -425,6 +447,7 @@ private class CpuFrameRenderer(
                         }
                     } else checkNotNull(decoder.getOutputImage(index)).use { it.syncLuma(samples.side) }
                 }
+                sequentialClock?.decoded(output.presentationTimeUs)
             }
             if (output.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                 result.complete(samples.endOfStream())
@@ -452,6 +475,35 @@ private class CpuFrameRenderer(
             width in 1..1920 && height in 1..1920 && width.toLong() * height <= MAX_CPU_FRAME_PIXELS &&
             rotationDegrees == 0 &&
             initializationData.size <= 4 && initializationData.all { it.size <= 65_536 }
+}
+
+/**
+ * Only the auxiliary Media3 Playback thread uses this state. Its clock can run ahead far
+ * enough to retire already decoded input, but not up to compressed packets we still need.
+ * This intentionally has no authority over the decoder/output sampling PTS or user's player.
+ */
+internal class SequentialFrameClock : MediaClock {
+    companion object { const val KEEP_BEHIND_US = 400_000L }
+
+    private var originUs: Long = C.TIME_UNSET
+    private var decodedThroughUs: Long = C.TIME_UNSET
+    val ready: Boolean get() = originUs != C.TIME_UNSET && decodedThroughUs >= originUs
+
+    override fun getPositionUs(): Long =
+        if (ready) maxOf(originUs, decodedThroughUs - KEEP_BEHIND_US) else originUs.coerceAtLeast(0L)
+
+    // This clock advances with decoded packets, never with Android wall time/speed.
+    override fun getPlaybackParameters() = PlaybackParameters.DEFAULT
+    override fun setPlaybackParameters(playbackParameters: PlaybackParameters) = Unit
+
+    fun decoded(ptsUs: Long) {
+        if (ptsUs >= 0L && ptsUs > decodedThroughUs) decodedThroughUs = ptsUs
+    }
+
+    fun reset(rendererPositionUs: Long) {
+        originUs = rendererPositionUs.takeIf { it >= 0L } ?: C.TIME_UNSET
+        decodedThroughUs = C.TIME_UNSET
+    }
 }
 
 /** Manifest metadata can be unknown ahead of reading its selected variant. Before decoding

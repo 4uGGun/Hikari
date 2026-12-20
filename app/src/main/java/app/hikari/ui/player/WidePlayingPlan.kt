@@ -18,6 +18,7 @@ internal object WidePlayingPlan {
     const val SINGLE_WINDOW_MS = 39_200L
     const val SINGLE_PICTURE_PART_MS = 10_800L
     const val SINGLE_DONOR_CORRIDOR_MS = SINGLE_WINDOW_MS + 2 * RADIUS_MS
+    const val FAST_DONOR_CORRIDOR_MS = SINGLE_PICTURE_PART_MS + 2 * RADIUS_MS
     private const val MIN_START_GAP_MS = WINDOW_MS + 10_000L + 2 * PAD_MS
     private const val MAX_PTS_MS = 1_000_000_000L // accepted PTS domain of WideCoarse
     private const val AVOID_INTRO_MS = 150_000L
@@ -86,8 +87,17 @@ internal object WidePlayingPlan {
         return mergeObservedSparseParts(corridor, chunks, rows, corridor.lengthMs)
     }
 
+    /** One decoder epoch over the full Fast Wide corridor, with the same actual PTS rules. */
+    fun singleFastDonorFrames(corridor: Span, rows: List<VideoFrame>): List<VideoFrame>? =
+        if (corridor.lengthMs == FAST_DONOR_CORRIDOR_MS)
+            mergeObservedSparseParts(
+                corridor, listOf(corridor), listOf(rows), FAST_DONOR_CORRIDOR_MS, maxPartMs = FAST_DONOR_CORRIDOR_MS,
+            )
+        else null
+
     private fun mergeObservedSparseParts(
         corridor: Span, chunks: List<Span>, rows: List<List<VideoFrame>>, maxCorridorMs: Long,
+        maxPartMs: Long = 40_000L,
     ): List<VideoFrame>? {
         if (corridor.lengthMs > maxCorridorMs || chunks.isEmpty() || chunks.size > 1_024 ||
             rows.size != chunks.size || chunks.first().startMs != corridor.startMs ||
@@ -96,7 +106,7 @@ internal object WidePlayingPlan {
         data class Seen(val frame: VideoFrame, val owners: MutableSet<Int>)
         val bySlot = sortedMapOf<Long, Seen>()
         for ((i, part) in chunks.withIndex()) {
-            if (part.lengthMs !in 1_000L..40_000L || part.startMs < corridor.startMs ||
+            if (part.lengthMs !in 1_000L..maxPartMs || part.startMs < corridor.startMs ||
                 part.endExclusiveMs > corridor.endExclusiveMs ||
                 (part.startMs - corridor.startMs) % COARSE_STEP_MS != 0L || rows[i].isEmpty()) return null
             if (i > 0) {

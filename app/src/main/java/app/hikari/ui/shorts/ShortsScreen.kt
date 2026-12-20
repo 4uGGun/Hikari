@@ -60,7 +60,14 @@ internal fun ShortsScreen(session: ShortsSession, onOpenAnime: (Long) -> Unit) {
     val players = sessionState.players
     val player = players?.active
     val scope = rememberCoroutineScope()
-    var settingsOpen by remember(session) { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    // Apply the persisted gear selection once; the session drains the preceding feed.
+    LaunchedEffect(session, settings.shortsTitleMode, settings.shortsFilter) { session.start() }
+    LaunchedEffect(session, sessionState.feedNotice, sessionState.episodes.isNotEmpty()) {
+        if (sessionState.episodes.isNotEmpty()) sessionState.feedNotice?.let {
+            android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
     var listSelection by remember(session) { mutableStateOf<ShortsLibrarySelection?>(null) }
     val retriedAsHls = remember(session, session.generation) { mutableSetOf<Int>() }
     val feed = sessionState.episodes
@@ -88,7 +95,10 @@ internal fun ShortsScreen(session: ShortsSession, onOpenAnime: (Long) -> Unit) {
     }
 
     DisposableEffect(session) {
-        onDispose { session.pauseAndRemember() }
+        onDispose {
+            session.setQuickPrefsOpen(false, resumePrevious = false)
+            session.pauseAndRemember()
+        }
     }
 
     // Observe both players across the handoff. A preview error is retried only on selection.
@@ -144,58 +154,74 @@ internal fun ShortsScreen(session: ShortsSession, onOpenAnime: (Long) -> Unit) {
             ) session.markFailed(page)
         }
     }
-    if (indices.isEmpty() || player == null || snapshot == null) {
-        ShortsEmptyState(loading = sessionState.loading, unavailable = feed.isNotEmpty() || player == null,
-            retry = session::retryFeed)
-    } else ShortsPager(
-        pagerState = pagerState,
-        feed = feed,
-        snapshot = snapshot,
-        clipReady = players.activeIndex == page,
-        indices = indices,
-        onSettingsClick = { settingsOpen = true },
-        onAddToLibrary = { episode ->
-            scope.launch {
-                val (categories, currentCategory) = session.libraryListSelection(episode.libraryAnimeId)
-                listSelection = ShortsLibrarySelection(episode, categories, currentCategory)
+    ShortsQuickPrefsHost(
+        onVisibilityChange = { session.setQuickPrefsOpen(it) },
+        content = { onSettingsClick ->
+            if (indices.isEmpty() || player == null || snapshot == null) {
+                ShortsEmptyState(
+                    loading = sessionState.loading,
+                    unavailable = feed.isNotEmpty() || player == null,
+                    retry = session::retryFeed,
+                    notice = sessionState.feedNotice,
+                    onSettingsClick = onSettingsClick,
+                )
+            } else ShortsPager(
+                pagerState = pagerState,
+                feed = feed,
+                snapshot = snapshot,
+                clipReady = players.activeIndex == page,
+                indices = indices,
+                onSettingsClick = onSettingsClick,
+                onAddToLibrary = { episode ->
+                    scope.launch {
+                        val (categories, currentCategory) = session.libraryListSelection(episode.libraryAnimeId)
+                        listSelection = ShortsLibrarySelection(episode, categories, currentCategory)
+                    }
+                },
+                onOpenAnime = { onOpenAnime(it.libraryAnimeId) },
+                onTogglePlayback = { session.setPlaying(!player.isPlaying) },
+                onSeek = session::seekTo,
+                boostPlayer = player,
+            ) { index ->
+                ShortsPlayerSurface(
+                    player = players.forPage(index),
+                    cropZoom = settings.shortsCropZoom,
+                    ambientLight = settings.shortsAmbientLight,
+                )
+                if (model != null && index == players.activeIndex && index !in sessionState.failed) {
+                    sessionState.prepared[index]?.let {
+                        ShortCaption(player, model, it.mediaItem.mediaId, settings.shortsCaptionStyle, session.captions.lines,
+                            settings.shortsCaptionHeight)
+                    }
+                }
             }
         },
-        onOpenAnime = { onOpenAnime(it.libraryAnimeId) },
-        onTogglePlayback = { session.setPlaying(!player.isPlaying) },
-        onSeek = session::seekTo,
-        boostPlayer = player,
-    ) { index ->
-        ShortsPlayerSurface(
-            player = players.forPage(index),
-            cropZoom = settings.shortsCropZoom,
-            ambientLight = settings.shortsAmbientLight,
-        )
-        if (model != null && index == players.activeIndex && index !in sessionState.failed) {
-            sessionState.prepared[index]?.let {
-                ShortCaption(player, model, it.mediaItem.mediaId, settings.shortsCaptionStyle, session.captions.lines,
-                    settings.shortsCaptionHeight)
-            }
-        }
-    }
-    if (settingsOpen) {
-        ShortsSettingsSheet(
-            cropZoom = settings.shortsCropZoom,
-            clipLengthSeconds = settings.shortsDurationSeconds,
-            ambientLight = settings.shortsAmbientLight,
-            onDismiss = { settingsOpen = false },
-            onCropZoomChange = session::setCropZoom,
-            onClipLengthChange = session::setClipLengthSeconds,
-            onAmbientLightChange = session::setAmbientLight,
-            modelState = models,
-            captionError = captionError,
-            captionStatus = captionStatus,
-            captionStyle = settings.shortsCaptionStyle,
-            onCaptionStyleChange = session::setCaptionStyle,
-            captionHeight = settings.shortsCaptionHeight,
-            onCaptionHeightChange = session::setCaptionHeight,
-            onModelChange = session.models::select,
-        )
-    }
+        sheet = { onDismiss ->
+            val filterLists by session.filterLists.collectAsStateWithLifecycle(initialValue = emptyList())
+            ShortsSettingsSheet(
+                cropZoom = settings.shortsCropZoom,
+                clipLengthSeconds = settings.shortsDurationSeconds,
+                ambientLight = settings.shortsAmbientLight,
+                onDismiss = onDismiss,
+                onCropZoomChange = session::setCropZoom,
+                onClipLengthChange = session::setClipLengthSeconds,
+                onAmbientLightChange = session::setAmbientLight,
+                modelState = models,
+                captionError = captionError,
+                captionStatus = captionStatus,
+                captionStyle = settings.shortsCaptionStyle,
+                onCaptionStyleChange = session::setCaptionStyle,
+                captionHeight = settings.shortsCaptionHeight,
+                onCaptionHeightChange = session::setCaptionHeight,
+                onModelChange = session.models::select,
+                titleMode = settings.shortsTitleMode,
+                titleFilter = settings.shortsFilter,
+                adult = settings.showNsfw,
+                filterLists = filterLists,
+                onFeedPrefsChange = session::setFeedPrefs,
+            )
+        },
+    )
     listSelection?.let { selection ->
         ListPickerDialog(
             title = "Куда добавить «" + selection.episode.animeTitle + "»?",
@@ -225,16 +251,27 @@ private val PARSING_ERRORS = setOf(
 )
 
 @Composable
-private fun ShortsEmptyState(loading: Boolean, unavailable: Boolean, retry: () -> Unit) {
+internal fun ShortsEmptyState(
+    loading: Boolean,
+    unavailable: Boolean,
+    retry: () -> Unit,
+    notice: String? = null,
+    onSettingsClick: () -> Unit,
+) {
     Box(
-        Modifier.fillMaxSize().background(Color.Black).padding(28.dp),
+        Modifier.fillMaxSize().background(Color.Black),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.align(Alignment.TopCenter)) { ShortsTopBar(onSettingsClick) }
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 28.dp)) {
             if (loading) {
                 CircularProgressIndicator(color = Color.White)
                 Spacer(Modifier.height(18.dp))
                 Text("Подготавливаем ленту…", color = Color.White)
+            } else if (notice != null) {
+                Text(notice, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Spacer(Modifier.height(12.dp))
+                androidx.compose.material3.Button(onClick = retry) { Text("Обновить Shorts") }
             } else if (unavailable) {
                 Text("Нет доступных роликов", style = MaterialTheme.typography.titleLarge, color = Color.White)
                 Spacer(Modifier.height(12.dp))

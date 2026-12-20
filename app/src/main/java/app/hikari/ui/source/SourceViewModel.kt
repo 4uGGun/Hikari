@@ -1,5 +1,6 @@
 package app.hikari.ui.source
 
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import app.hikari.sora.SoraSource
 import app.hikari.sources.HikariSource
 
@@ -172,9 +173,9 @@ class SourceViewModel(
             val page = st.page + 1
             try {
                 val result = when (st.listing) {
-                    Listing.POPULAR -> s.getPopularAnime(page)
-                    Listing.LATEST -> s.getLatestUpdates(page)
-                    Listing.SEARCH -> s.getSearchAnime(page, st.query.trim(), filters)
+                    Listing.POPULAR -> SourceRequestScope.withSource(s.id) { s.getPopularAnime(page) }
+                    Listing.LATEST -> SourceRequestScope.withSource(s.id) { s.getLatestUpdates(page) }
+                    Listing.SEARCH -> SourceRequestScope.withSource(s.id) { s.getSearchAnime(page, st.query.trim(), filters) }
                 }
                 _state.update { cur ->
                     val known = cur.items.mapNotNull { it.safeUrl() }.toHashSet()

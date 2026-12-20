@@ -84,16 +84,7 @@ class AppProxySelector(
     fun proxyFor(host: String?): Proxy {
         if (host == null || isLocal(host)) return Proxy.NO_PROXY
         val s = settings()
-        if (s.tunnelActive) {
-            // No tunnel yet (it starts, or it failed): a connection that fails, not one that leaks past it.
-            val port = tunnelPort() ?: DEAD_PORT
-            return Proxy(Proxy.Type.SOCKS, InetSocketAddress(InetAddress.getByAddress(LOOPBACK), port))
-        }
-        if (s.proxyActive) {
-            val type = if (s.proxy == ProxyKind.SOCKS5) Proxy.Type.SOCKS else Proxy.Type.HTTP
-            return Proxy(type, InetSocketAddress.createUnresolved(s.proxyHost.trim(), s.proxyPort))
-        }
-        return Proxy.NO_PROXY
+        return routeProxy(host, s, if (s.tunnelActive) tunnelPort() else null)
     }
 
     override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
@@ -103,6 +94,23 @@ class AppProxySelector(
 
         /** A port nothing listens on. */
         private const val DEAD_PORT = 9
+
+        internal fun unavailableProxy(): Proxy =
+            Proxy(Proxy.Type.SOCKS, InetSocketAddress(InetAddress.getByAddress(LOOPBACK), DEAD_PORT))
+
+        internal fun routeProxy(host: String?, s: NetSettings, port: Int?, bypassLocal: Boolean = true): Proxy {
+            if (host == null || bypassLocal && isLocal(host)) return Proxy.NO_PROXY
+            if (s.tunnelActive) {
+                // Refuse to fall back to another route while the selected tunnel starts or fails.
+                return if (port == null) unavailableProxy()
+                else Proxy(Proxy.Type.SOCKS, InetSocketAddress(InetAddress.getByAddress(LOOPBACK), port))
+            }
+            if (s.proxyActive) {
+                val type = if (s.proxy == ProxyKind.SOCKS5) Proxy.Type.SOCKS else Proxy.Type.HTTP
+                return Proxy(type, InetSocketAddress.createUnresolved(s.proxyHost.trim(), s.proxyPort))
+            }
+            return Proxy.NO_PROXY
+        }
 
         private val PRIVATE_V4 = Regex("""^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)\d""")
 
@@ -120,6 +128,10 @@ class AppProxyAuthenticator(private val settings: () -> NetSettings) : Authentic
     override fun authenticate(route: okhttp3.Route?, response: okhttp3.Response): okhttp3.Request? {
         val s = settings()
         if (!s.proxyActive || s.proxy != ProxyKind.HTTP || s.proxyUser.isEmpty()) return null
+        val proxy = route?.proxy ?: return null
+        val address = proxy.address() as? InetSocketAddress ?: return null
+        if (proxy.type() != Proxy.Type.HTTP || address.port != s.proxyPort ||
+            !address.hostString.equals(s.proxyHost.trim().trim('[', ']'), ignoreCase = true)) return null
         if (response.request.header("Proxy-Authorization") != null) return null
         return response.request.newBuilder()
             .header("Proxy-Authorization", Credentials.basic(s.proxyUser, s.proxyPassword))
@@ -128,12 +140,20 @@ class AppProxyAuthenticator(private val settings: () -> NetSettings) : Authentic
 
     companion object {
         /** SOCKS5 logins go through the Java authenticator: installed once, answers for the user's proxy only. */
-        fun installSocks(settings: () -> NetSettings) {
+        fun installSocks(settings: () -> NetSettings, tunnelPort: () -> Int? = { null }) {
             java.net.Authenticator.setDefault(object : java.net.Authenticator() {
                 override fun getPasswordAuthentication(): PasswordAuthentication? {
                     val s = settings()
-                    if (!s.proxyActive || s.proxy != ProxyKind.SOCKS5 || s.proxyUser.isEmpty()) return null
-                    if (requestingPort != s.proxyPort) return null
+                    // Non-selected sources can still use the ordinary proxy while AWG runs.
+                    // Never give that proxy's credentials to the local AmneziaWG SOCKS endpoint.
+                    val ordinary = s.copy(tunnel = false)
+                    if (!ordinary.proxyActive || ordinary.proxy != ProxyKind.SOCKS5 || ordinary.proxyUser.isEmpty()) return null
+                    if (requestingPort == tunnelPort() && AppProxySelector.isLocal(requestingHost.orEmpty())) return null
+                    // Android/OpenJDK use the six-argument Authenticator callback for SOCKS5.
+                    // It reports SERVER, so authorize by the socket protocol and exact proxy endpoint.
+                    val host = requestingHost?.trim()?.trim('[', ']')
+                    if (!requestingProtocol.equals("SOCKS5", ignoreCase = true) || requestingPort != ordinary.proxyPort ||
+                        !host.equals(ordinary.proxyHost.trim().trim('[', ']'), ignoreCase = true)) return null
                     return PasswordAuthentication(s.proxyUser, s.proxyPassword.toCharArray())
                 }
             })

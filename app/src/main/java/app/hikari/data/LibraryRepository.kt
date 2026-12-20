@@ -136,6 +136,21 @@ class LibraryRepository(private val db: HikariDatabase) {
         if (existing.isEmpty()) 0 else carried.count { it.lastWatchedAt == 0L && !it.seen }
     }
 
+    /** Caches one episode reference for Shorts without editing progress, favourites or release dates. */
+    suspend fun cacheShortsEpisode(animeId: Long, remote: SEpisode): EpisodeEntity? = db.withTransaction {
+        val url = remote.safeUrl() ?: return@withTransaction null
+        episodeDao.forAnime(animeId).firstOrNull { it.url == url }?.let { return@withTransaction it }
+        val fallback = remote.episode_number.takeIf { it.isFinite() && it >= 0f }
+            ?.let { app.hikari.util.episodeNumberText(it) }?.let { "Серия $it" } ?: "Серия"
+        val row = EpisodeEntity(
+            animeId = animeId, url = url, name = remote.safeName().orEmpty().ifBlank { fallback },
+            episodeNumber = remote.episode_number, dateUpload = remote.date_upload, scanlator = remote.scanlator,
+            summary = remote.summary, previewUrl = remote.preview_url, filler = remote.fillermark,
+        )
+        val id = episodeDao.insertAll(listOf(row)).singleOrNull() ?: return@withTransaction null
+        if (id > 0) row.copy(id = id) else episodeDao.forAnime(animeId).firstOrNull { it.url == url }
+    }
+
     /** Remembers which source entry provides the episodes of a catalogue entry. */
     suspend fun link(catalogId: Long, sourceAnimeId: Long?) {
         animeDao.setLinked(catalogId, sourceAnimeId)

@@ -106,6 +106,48 @@ class CpuFrameCaptureTest {
         assertEquals(listOf(5_012L, 5_412L), samples.frames().map { it.timeMs })
     }
 
+    @Test fun sequentialClockMovesOnlyBehindActuallyDecodedFrames() {
+        val clock = SequentialFrameClock()
+        val origin = 100_000_000L // renderer clock already contains its stream offset
+        assertFalse(clock.ready)
+        clock.reset(origin)
+        clock.decoded(origin - 1L) // true decode preroll
+        assertFalse(clock.ready)
+        assertEquals(origin, clock.getPositionUs())
+        clock.decoded(origin)
+        assertTrue(clock.ready)
+        assertEquals(origin, clock.getPositionUs())
+        clock.decoded(origin + 1_000_000L)
+        assertEquals(origin + 600_000L, clock.getPositionUs())
+        clock.decoded(origin + 910_000L) // codec reorder doesn't rewind the clock.
+        assertEquals(origin + 600_000L, clock.getPositionUs())
+        clock.reset(origin + 55_000_000L) // rejects a previous decoder generation.
+        assertFalse(clock.ready)
+        assertEquals(origin + 55_000_000L, clock.getPositionUs())
+    }
+
+    @Test fun sequentialDonorHasAllActualSlotsAndRejectsAHoleOrRegressedPts() {
+        val span = WidePlayingPlan.Span(150_000L, 150_000L + WidePlayingPlan.FAST_DONOR_CORRIDOR_MS)
+        val cfg = SyncFrameCapturePlan.sequentialFastDonor(span.lengthMs)
+        val samples = CpuFrameSampling(span.startMs, cfg, false)
+        val held = ByteArray(1024)
+        val seek = cfg.decodeStartMs(span.startMs, 4_000)
+        for (at in seek until span.endExclusiveMs step 40L) {
+            samples.offer((at + 11L) * 1_000L) { held }
+        }
+        val frames = samples.endOfStream()
+        val kept = checkNotNull(WidePlayingPlan.singleFastDonorFrames(span, frames))
+        assertEquals(327, kept.size)
+        assertEquals(150_011L, kept.first().timeMs)
+        assertEquals(span.startMs + 326 * 400L + 11L, kept.last().timeMs)
+        assertEquals((span.startMs until span.endExclusiveMs step 400L).toList(), kept.map { it.requestedTimeMs })
+        assertNull(WidePlayingPlan.singleFastDonorFrames(span, frames.take(100)))
+        assertNull(WidePlayingPlan.singleFastDonorFrames(span, frames.filterIndexed { i,_ -> i !in 49..51 }))
+        assertNull(WidePlayingPlan.singleFastDonorFrames(span, frames.toMutableList().apply {
+            this[50] = this[50].copy(timeMs = this[49].timeMs)
+        }))
+    }
+
     @Test fun knownHlsHeightMustBeProvedByTheActualDecoderFormat() {
         assertTrue(matchesCaptureHeight(720, 720))
         assertTrue(matchesCaptureHeight(480, null))

@@ -218,14 +218,21 @@ internal class HikariSource(
 
     private fun identifier(id: String): String = buildJsonObject { put("id", id) }.toString()
 
-    private suspend inline fun <reified T> call(method: String, args: String): T = try {
-        val value = invoke(method, args) ?: error("Empty result")
-        json.decodeFromString<T>(value)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Diag.w("Hikari Sources", "${manifest.id}: ошибка $method", e)
-        throw IOException("Источник не смог выполнить запрос. Повторите попытку или выберите другой источник.", e)
+    private suspend inline fun <reified T> call(method: String, args: String): T {
+        // Fail before script execution if honoring this split route would remove the
+        // native source's existing HTTPS and public-address constraints.
+        network.requireRoute()
+        return try {
+            val value = invoke(method, args) ?: error("Empty result")
+            json.decodeFromString<T>(value)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HikariRestrictedRouteException) {
+            throw e
+        } catch (e: Exception) {
+            Diag.w("Hikari Sources", "${manifest.id}: ошибка $method", e)
+            throw IOException("Источник не смог выполнить запрос. Повторите попытку или выберите другой источник.", e)
+        }
     }
 
     @Serializable private data class Page(val items: List<ListItem>, val hasNext: Boolean = false)

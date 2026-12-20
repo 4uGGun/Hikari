@@ -343,6 +343,41 @@ class FrameCaptureTest {
     }
 
     @Test
+    fun sequentialDonorKeepsTheOldAttemptCapsAcrossMoreThan48HlsRequests() {
+        val cap = 96L * 1024 * 1024
+        val plan = SyncFrameCapturePlan.sequentialFastDonor(WidePlayingPlan.FAST_DONOR_CORRIDOR_MS)
+        assertEquals(180_000L, plan.effectiveWallTimeoutMs(oneTapPaced = true))
+        assertEquals(cap, frameCaptureByteCap(plan, fastPaused = true, sharedByteCap = cap))
+        assertEquals(10_600L, plan.decodeStartMs(14_600L, 4_000))
+        assertThrows(IllegalArgumentException::class.java) {
+            SyncFrameCapturePlan.shadowSparse(WidePlayingPlan.FAST_DONOR_CORRIDOR_MS)
+        }
+        assertThrows(IllegalArgumentException::class.java) { plan.copy(sequentialDonor = false) }
+        assertThrows(IllegalArgumentException::class.java) { plan.copy(windowMs = plan.windowMs + 1L) }
+        val global = SyncReadLimit(cap)
+        val profiles = mutableListOf<FrameReadProfile>()
+        val picture = FrameReadBudget(limit = global)
+        picture.use {
+            repeat(10) { picture.fake().newCall(request).execute().use { assertEquals("abcd", it.body.string()) } }
+        }
+        val donor = FrameReadBudget(limit = global, maxRequests = SYNC_ATTEMPT_REQUEST_LIMIT, profile = { profiles += it })
+        donor.use {
+            val client = donor.fake()
+            repeat(150) { client.newCall(request).execute().use { assertEquals("abcd", it.body.string()) } }
+            val exhausted = assertThrows(SyncProbeFailure::class.java) {
+                client.newCall(request).execute().close()
+            }
+            assertEquals(SyncProbeIssue.BUDGET, exhausted.issue)
+        }
+        donor.close() // Media3 release and parent lease close cannot double-log.
+        val profile = profiles.single()
+        assertEquals(150, profile.requests)
+        assertEquals(150, profile.responses)
+        assertEquals(600L, profile.bodyBytes)
+        assertTrue(checkNotNull(profile.firstResponseMs) in 0L..profile.wallMs)
+    }
+
+    @Test
     fun onlyExplicitPauseCanUseConnectHeadroomAndStillHonorsGuardCancellation() {
         val g = ShadowGuard(ShadowPolicy.pausedOneShot(), { 0L }, { error("No wait needed") }, 0L)
         val playback = OkHttpClient.Builder().connectTimeout(15L, TimeUnit.SECONDS).build()

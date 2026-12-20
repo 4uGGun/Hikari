@@ -21,7 +21,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.ByteArrayInputStream
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** `networkFetch` for Sora modules: opens the page in an invisible WebView and records every request it makes. */
@@ -63,7 +65,11 @@ class WebViewSniffer(
         )
     }
 
-    override fun sniff(url: String, optionsJson: String, done: (resultJson: String) -> Unit) {
+    override fun sniff(url: String, optionsJson: String, done: (resultJson: String) -> Unit) =
+        sniffWhenPermitted(url, optionsJson, { true }, done)
+
+    override fun sniffWhenPermitted(url: String, optionsJson: String, permitted: () -> Boolean, done: (String) -> Unit) {
+        if (!soraBrowserPermitted(permitted)) return done(soraBrowserFailure(url, SOURCE_WEBVIEW_ROUTE_ERROR))
         val options = parse(optionsJson)
         if (active.incrementAndGet() > MAX_ACTIVE) {
             active.decrementAndGet()
@@ -71,7 +77,7 @@ class WebViewSniffer(
             return
         }
         val posted = main.post {
-            val session = Session(url, options) { result ->
+            val session = Session(url, options, permitted) { result ->
                 active.decrementAndGet()
                 done(result)
             }
@@ -93,7 +99,12 @@ class WebViewSniffer(
         put("error", error)
     }.toString()
 
-    private inner class Session(val url: String, val options: Options, val done: (String) -> Unit) {
+    private inner class Session(
+        val url: String,
+        val options: Options,
+        val permitted: () -> Boolean,
+        val done: (String) -> Unit,
+    ) {
         // A separate Handler lets cleanup remove only this session's scheduled work.
         private val callbacks = Handler(Looper.getMainLooper())
         private val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
@@ -106,9 +117,25 @@ class WebViewSniffer(
         private var completed = false
         private var interacted = false
         @Volatile private var cutoffUrl: String? = null
+        private val routeRevoked = AtomicBoolean()
+        private val routeMonitor = object : Runnable {
+            override fun run() {
+                if (completed) return
+                if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
+                callbacks.postDelayed(this, ROUTE_CHECK_MS)
+            }
+        }
+
+        // Policy may change between the module call and this main-looper session.
+        // Once revoked, never resume an old view or return its observed requests/cookies.
+        private fun routeAllowed(): Boolean {
+            if (!routeRevoked.get() && !soraBrowserPermitted(permitted)) routeRevoked.set(true)
+            return !routeRevoked.get()
+        }
 
         @SuppressLint("SetJavaScriptEnabled")
         fun start() {
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             val wv = createView(context)
             webView = wv
             wv.settings.apply {
@@ -120,7 +147,19 @@ class WebViewSniffer(
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
             wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (routeAllowed()) return false
+                    callbacks.post { fail(SOURCE_WEBVIEW_ROUTE_ERROR) }
+                    return true
+                }
+
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    if (!routeAllowed()) {
+                        if (!finishing) callbacks.post { fail(SOURCE_WEBVIEW_ROUTE_ERROR) }
+                        return WebResourceResponse(
+                            "text/plain", "UTF-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)),
+                        )
+                    }
                     synchronized(requests) {
                         if (finishing) return null
                         val u = request.url.toString()
@@ -135,6 +174,7 @@ class WebViewSniffer(
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
+                    if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
                     if (!interacted && !finishing && webView === view) {
                         interacted = true
                         mute()
@@ -147,7 +187,9 @@ class WebViewSniffer(
                     return true
                 }
             }
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             callbacks.postDelayed({ finish() }, options.timeoutMs)
+            callbacks.postDelayed(routeMonitor, ROUTE_CHECK_MS)
             callbacks.postDelayed(object : Runnable {
                 override fun run() {
                     if (finishing) return
@@ -166,6 +208,7 @@ class WebViewSniffer(
         }
 
         private fun mute() {
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             val wv = webView ?: return
             if (finishing) return
             runCatching {
@@ -179,6 +222,7 @@ class WebViewSniffer(
         private fun quote(s: String) = JsonPrimitive(s).toString()
 
         private fun waitFor(index: Int, deadline: Long, then: () -> Unit) {
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             val wv = webView ?: return
             if (finishing) return
             val selectors = options.waitForSelectors
@@ -203,6 +247,7 @@ class WebViewSniffer(
         }
 
         private fun click(index: Int) {
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             val wv = webView ?: return
             if (finishing || index >= options.clickSelectors.size) return
             val sel = options.clickSelectors[index]
@@ -216,12 +261,14 @@ class WebViewSniffer(
         }
 
         private fun finish() {
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             if (finishing) return
             finishing = true
             // Serialize with the interception callback before clearing its queued work.
             synchronized(requests) { callbacks.removeCallbacksAndMessages(null) }
             val wv = webView ?: return fail("WebView недоступен")
             if (!options.returnHtml) return complete(wv, null)
+            callbacks.postDelayed(routeMonitor, ROUTE_CHECK_MS)
             callbacks.postDelayed({ complete(wv, null) }, HTML_GRACE_MS)
             runCatching {
                 wv.evaluateJavascript("document.documentElement.outerHTML") { raw ->
@@ -234,6 +281,7 @@ class WebViewSniffer(
 
         private fun complete(wv: WebView, html: String?) {
             if (completed || webView !== wv) return
+            if (!routeAllowed()) return fail(SOURCE_WEBVIEW_ROUTE_ERROR)
             val result = runCatching { buildResult(wv, html) }.getOrElse { failure(url, "Не удалось получить результат WebView") }
             publish(result)
         }
@@ -286,6 +334,7 @@ class WebViewSniffer(
 
     companion object {
         private const val HTML_GRACE_MS = 1_000L
+        private const val ROUTE_CHECK_MS = 250L
         private const val MAX_ACTIVE = 3
         private const val MAX_REQUESTS = 2_000
     }

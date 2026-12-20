@@ -84,6 +84,15 @@ internal fun CatalogFilterSheet(
     }
 }
 
+/** Limits already enforced by the embedding feed, without changing Home's filter controls. */
+internal data class CatalogFilterConstraints(
+    val selectionDescription: String,
+    val allowedStatuses: Set<String>,
+    val minScore: Int? = null,
+    val allowSortOverride: Boolean = false,
+    val excludedKinds: Set<String> = emptySet(),
+)
+
 @Composable
 internal fun CatalogFilterContent(
     filter: CatalogFilter,
@@ -95,6 +104,7 @@ internal fun CatalogFilterContent(
     scroll: Boolean = true,
     /** The lists of «Избранное» for «Моя библиотека». */
     lists: List<CategoryEntity> = emptyList(),
+    constraints: CatalogFilterConstraints? = null,
 ) {
     val seasons = remember { seasonOptions() }
     val maxYear = remember { CatalogYears.max() }
@@ -115,18 +125,30 @@ internal fun CatalogFilterContent(
                 .then(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 20.dp),
         ) {
-            FilterGroup("Подборка") {
-                app.hikari.catalog.CatalogListing.entries.forEach { listing ->
-                    Pill(listing.title, selected = filter.listing == listing, onClick = { onChange(filter.copy(listing = listing)) })
+            if (constraints == null) {
+                FilterGroup("Подборка") {
+                    app.hikari.catalog.CatalogListing.entries.forEach { listing ->
+                        Pill(listing.title, selected = filter.listing == listing, onClick = { onChange(filter.copy(listing = listing)) })
+                    }
+                }
+            } else {
+                Text(
+                    constraints.selectionDescription,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 10.dp),
+                )
+            }
+            if (constraints == null || constraints.allowSortOverride) {
+                FilterGroup("Сортировка") {
+                    CatalogOrder.entries.forEach { order ->
+                        Pill(order.title, selected = filter.order == order, onClick = { onChange(filter.copy(order = order)) })
+                    }
                 }
             }
-            FilterGroup("Сортировка") {
-                CatalogOrder.entries.forEach { order ->
-                    Pill(order.title, selected = filter.order == order, onClick = { onChange(filter.copy(order = order)) })
-                }
-            }
-            FilterGroup("Статус") {
-                CatalogOptions.STATUSES.forEach { o ->
+            val statuses = CatalogOptions.STATUSES.filter { constraints == null || it.value in constraints.allowedStatuses }
+            if (statuses.isNotEmpty()) FilterGroup("Статус") {
+                statuses.forEach { o ->
                     CheckPill(o.title, o.value in filter.statuses) { onChange(filter.copy(statuses = filter.statuses.toggle(o.value))) }
                 }
             }
@@ -135,7 +157,7 @@ internal fun CatalogFilterContent(
                 // Any other kind and «Одиночный фильм» do not go together: picking one drops the other.
                 fun set(value: Set<String>) =
                     onChange(filter.copy(kind = app.hikari.catalog.CatalogKind.ALL, kinds = value, standaloneMovie = false))
-                CatalogOptions.KINDS.forEach { o ->
+                CatalogOptions.KINDS.filterNot { it.value in constraints?.excludedKinds.orEmpty() }.forEach { o ->
                     CheckPill(o.title, o.value in kinds) {
                         // «TV-сериал» covers its short, average and long ones.
                         val lengths = CatalogOptions.TV_LENGTHS.map { it.value }.toSet()
@@ -215,9 +237,12 @@ internal fun CatalogFilterContent(
             }
 
             FilterGroup("Оценка") {
-                Pill("Любая", selected = filter.minScore == null, onClick = { onChange(filter.copy(minScore = null)) })
-                CatalogOptions.SCORES.forEach { s ->
-                    Pill("★ $s+", selected = filter.minScore == s, onClick = { onChange(filter.copy(minScore = if (filter.minScore == s) null else s)) })
+                val floor = constraints?.minScore
+                val selected = filter.minScore?.takeIf { floor == null || it > floor }
+                Pill(if (floor == null) "Любая" else "От $floor по режиму", selected = selected == null,
+                    onClick = { onChange(filter.copy(minScore = null)) })
+                CatalogOptions.SCORES.filter { floor == null || it > floor }.forEach { s ->
+                    Pill("★ $s+", selected = selected == s, onClick = { onChange(filter.copy(minScore = if (selected == s) null else s)) })
                 }
             }
 

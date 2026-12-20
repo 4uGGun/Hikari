@@ -1,11 +1,15 @@
 package app.hikari.player
 
 import app.hikari.AppContainer
+import app.hikari.catalog.CatalogFilter
 import app.hikari.catalog.Shikimori
+import app.hikari.data.ShortsTitleMode
 import app.hikari.data.db.AnimeEntity
 import app.hikari.source.SourceManager
 import app.hikari.sources.HikariSource
 import app.hikari.torrent.TorrServerClient
+import app.hikari.ui.browse.languageEnabled
+import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import kotlin.random.Random
 
 /** One episode from one title, available for the Shorts queue. */
@@ -37,16 +41,47 @@ internal data class ShortsCandidate(
     val inLibrary: Boolean = false,
 )
 
+internal data class ShortsFeedBatch(val episodes: List<ShortsEpisode>, val fallbackNotice: String? = null)
+
 object ShortsFeed {
     const val QUEUE_SIZE = 5
-    /**
-     * Builds a randomized pool with at most one episode per anime. Pinned sources appear first in their saved order,
-     * followed by other installed video sources. The screen can take [QUEUE_SIZE] items and keep filling ahead.
-     */
+    /** Compatibility entry point for the standalone Shorts player. */
     suspend fun candidates(container: AppContainer): List<ShortsEpisode> {
+        val settings = container.settings.current
+        return load(container, mode = settings.shortsTitleMode, filter = settings.shortsFilter).episodes
+    }
+
+    internal suspend fun load(
+        container: AppContainer,
+        mode: ShortsTitleMode = container.settings.current.shortsTitleMode,
+        excludedMalIds: Set<Long> = emptySet(),
+        onlyNew: Boolean = false,
+        random: Random = Random.Default,
+        filter: CatalogFilter = container.settings.current.shortsFilter,
+    ): ShortsFeedBatch {
         container.sources.awaitReady()
-        val sourceEntries = container.sources.entries.value
-        val pinnedSourceIds = container.settings.current.pinnedIds
+        val settings = container.settings.current
+        val sourceEntries = container.sources.entries.value.filter { (id, entry) ->
+            id != Shikimori.SOURCE_ID && id.toString() !in settings.hiddenSources &&
+                !isTorrentSource(entry) && (settings.showNsfw || entry.extension?.isNsfw != true) &&
+                (id in settings.pinnedIds || languageEnabled(entry.source.lang, settings.languages))
+        }
+        val pinnedSourceIds = settings.pinnedIds.takeIf { settings.preferPinnedSource }.orEmpty()
+        if (sourceEntries.isEmpty()) return ShortsFeedBatch(emptyList(), "Нет включённых источников с видео.")
+
+        val discovery = findShortsInCatalog(
+            container, mode, sourceEntries.values.mapNotNull { it.source as? AnimeCatalogueSource },
+            pinnedSourceIds, !settings.showNsfw, excludedMalIds, random, filter = filter,
+        )
+        if (discovery.candidates.isNotEmpty()) return ShortsFeedBatch(
+            orderCandidates(discovery.candidates, pinnedSourceIds, random).map(ShortsCandidate::toEpisode),
+        )
+        if (onlyNew) return ShortsFeedBatch(emptyList())
+        explicitShortsFilterNotice(filter, discovery.catalogAnswered)?.let { notice ->
+            return ShortsFeedBatch(emptyList(), notice)
+        }
+
+        // Only the default feed may recover from cache, which has no exact catalogue-filter evidence.
         val allAnime = container.library.animeDao.all()
         val allAnimeById = allAnime.associateBy { it.id }
         val animeById = allAnime
@@ -56,12 +91,11 @@ object ShortsFeed {
                     anime.fetchType == AnimeEntity.FETCH_EPISODES &&
                     !isTorrentReference(anime.url)
             }
-            .filter { anime ->
-                val entry = sourceEntries[anime.source] ?: return@filter false
-                !isTorrentSource(entry)
-            }
+            .filter { it.source in sourceEntries }
             .associateBy { it.id }
-        if (animeById.isEmpty()) return emptyList()
+        val reason = if (discovery.catalogAnswered) "В выбранной подборке нет доступных серий."
+            else "Не удалось получить подборку из каталога."
+        if (animeById.isEmpty()) return ShortsFeedBatch(emptyList(), reason)
 
         val episodeCandidates = container.library.episodeDao.all()
             .asSequence()
@@ -87,33 +121,24 @@ object ShortsFeed {
             }
             .toList()
 
-        return orderCandidates(episodeCandidates, pinnedSourceIds)
-            .map {
-                ShortsEpisode(
-                    animeId = it.animeId,
-                    episodeId = it.episodeId,
-                    sourceId = it.sourceId,
-                    animeTitle = it.animeTitle,
-                    episodeTitle = it.episodeTitle,
-                    coverUrl = it.coverUrl,
-                    libraryAnimeId = it.libraryAnimeId,
-                    catalogMalId = it.catalogMalId,
-                    inLibrary = it.inLibrary,
-                )
-            }
+        val cached = orderCandidates(episodeCandidates, pinnedSourceIds, random).map(ShortsCandidate::toEpisode)
+        return ShortsFeedBatch(cached, if (cached.isEmpty()) reason else "$reason Показываем сохранённые тайтлы без фильтра.")
     }
 
-    /** Pinned source order wins, then each title and episode are sampled without replacement. */
+    /** Sample titles first; pins only choose among copies of the same title. */
     internal fun orderCandidates(
         candidates: List<ShortsCandidate>,
         pinnedSourceIds: List<Long>,
         random: Random = Random.Default,
     ): List<ShortsCandidate> {
         val pinnedRank = pinnedSourceIds.withIndex().associate { (index, sourceId) -> sourceId to index }
-        return candidates
-            .shuffled(random)
-            .sortedBy { pinnedRank[it.sourceId] ?: pinnedSourceIds.size }
-            .distinctBy { it.titleId }
+        return candidates.groupBy { it.catalogMalId?.let { id -> "mal:$id" } ?: "local:${it.titleId}" }
+            .values.shuffled(random).map { title ->
+                val bySource = title.groupBy { it.sourceId }
+                val pinned = bySource.keys.filter { it in pinnedRank }.minByOrNull { pinnedRank.getValue(it) }
+                val source = pinned ?: bySource.keys.toList().random(random)
+                bySource.getValue(source).distinctBy { it.episodeId }.random(random)
+            }
     }
 
     /** Starts a fresh shuffled pass and avoids repeating the last title at the cycle boundary when possible. */
@@ -121,10 +146,13 @@ object ShortsFeed {
         pool: List<ShortsEpisode>,
         previousTitleId: Long?,
         random: Random = Random.Default,
+        previousCatalogId: Long? = null,
     ): List<ShortsEpisode> {
-        val cycle = pool.shuffled(random)
-        if (cycle.size < 2 || previousTitleId == null || cycle.first().libraryAnimeId != previousTitleId) return cycle
-        val different = cycle.indexOfFirst { it.libraryAnimeId != previousTitleId }
+        fun matchesPrevious(episode: ShortsEpisode) = if (previousCatalogId != null && episode.catalogMalId != null)
+            previousCatalogId == episode.catalogMalId else previousTitleId == episode.libraryAnimeId
+        val cycle = pool.distinctBy(ShortsEpisode::feedTitleKey).shuffled(random)
+        if (cycle.size < 2 || !matchesPrevious(cycle.first())) return cycle
+        val different = cycle.indexOfFirst { !matchesPrevious(it) }
         if (different < 0) return cycle
         return cycle.toMutableList().apply {
             add(0, removeAt(different))
@@ -147,3 +175,17 @@ object ShortsFeed {
         return TorrServerClient.streamTarget(value) != null
     }
 }
+
+/** Explicit filters must not be bypassed with unrelated saved titles after a failed/empty lookup. */
+internal fun explicitShortsFilterNotice(filter: CatalogFilter, catalogAnswered: Boolean): String? =
+    if (filter.activeCount == 0) null
+    else if (catalogAnswered) "По выбранным фильтрам нет доступных видео."
+    else "Не удалось получить видео по выбранным фильтрам. Попробуйте ещё раз."
+
+internal fun ShortsEpisode.feedTitleKey() = catalogMalId?.let { "mal:$it" } ?: "local:$libraryAnimeId"
+
+private fun ShortsCandidate.toEpisode() = ShortsEpisode(
+    animeId = animeId, episodeId = episodeId, sourceId = sourceId, animeTitle = animeTitle,
+    episodeTitle = episodeTitle, coverUrl = coverUrl, libraryAnimeId = libraryAnimeId,
+    catalogMalId = catalogMalId, inLibrary = inLibrary,
+)

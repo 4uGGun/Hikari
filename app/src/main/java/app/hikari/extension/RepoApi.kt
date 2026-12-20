@@ -59,7 +59,7 @@ class RepoApi(private val network: NetworkHelper, private val json: Json) {
 
     suspend fun fetchRepo(baseUrl: String): RepoEntity {
         val meta = runCatching {
-            val body = network.client.newCall(GET("$baseUrl/repo.json")).awaitSuccess().use { it.body.string() }
+            val body = network.genericClient.newCall(GET("$baseUrl/repo.json")).awaitSuccess().use { it.body.string() }
             json.decodeFromString<RepoJson>(body).meta
         }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         // Make sure the index exists, otherwise this is not a repository at all.
@@ -75,7 +75,7 @@ class RepoApi(private val network: NetworkHelper, private val json: Json) {
     }
 
     private suspend fun fetchIndexRaw(baseUrl: String): List<IndexEntry> {
-        val body = network.client.newCall(GET("$baseUrl/index.min.json")).awaitSuccess().use { it.body.string() }
+        val body = network.genericClient.newCall(GET("$baseUrl/index.min.json")).awaitSuccess().use { it.body.string() }
         return json.decodeFromString<List<IndexEntry>>(body)
     }
 

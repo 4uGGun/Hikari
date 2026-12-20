@@ -55,6 +55,14 @@ class SettingsEntryNavigationTest {
         compose.runOnIdle { assertEquals(listOf("journal"), destinations) }
     }
 
+    @Test fun shortsModesAreNotInGlobalSettings() {
+        showSettings()
+        compose.onNodeWithText("Shorts").assertDoesNotExist()
+        for (title in listOf("Онгоинги", "Лучшее", "Случайное")) {
+            compose.onNodeWithText(title).assertDoesNotExist()
+        }
+    }
+
     @Test fun retiredEngineChooserIsNotInSettings() {
         showSettings()
         compose.onNodeWithText("Движок воспроизведения").assertDoesNotExist()

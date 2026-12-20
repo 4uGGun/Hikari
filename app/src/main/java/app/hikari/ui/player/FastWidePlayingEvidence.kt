@@ -16,44 +16,44 @@ internal suspend fun runFastWidePlaying(
     capture: suspend (isDonor: Boolean, startMs: Long, plan: SyncFrameCapturePlan) -> List<VideoFrame>,
 ): PlayingFinding {
     val step = WidePlayingPlan.COARSE_STEP_MS
-    val slots = (plan.picturePieces + plan.donorPieces).sumOf { (it.lengthMs - 1L) / step + 1L }
+    val slots = (plan.picturePieces + plan.donorCoarse).sumOf { (it.lengthMs - 1L) / step + 1L }
     val reserve = Math.toIntExact(64L * 1024L + slots * 1024L)
     val opened = System.nanoTime()
     var issue: String? = null
     fun no(reason: String) = PlayingFinding("Быстрая синхронизация: " + reason + ". Сдвиг не изменён.")
     if (!g.policy.requiresExplicitPause || plan.picturePieces.size != 1 ||
+        plan.donorCoarse.lengthMs != WidePlayingPlan.FAST_DONOR_CORRIDOR_MS ||
         plan.donorCoarse.startMs != plan.picture.startMs - WidePlayingPlan.RADIUS_MS ||
         plan.donorCoarse.endExclusiveMs != plan.picture.endExclusiveMs + WidePlayingPlan.RADIUS_MS)
         return no("нет допустимого коридора")
 
-    suspend fun read(donor: Boolean, span: WidePlayingPlan.Span, pieces: List<WidePlayingPlan.Span>): List<LumaWitness.Frame>? {
+    suspend fun read(donor: Boolean, p: WidePlayingPlan.Span): List<LumaWitness.Frame>? {
         val side = if (donor) "источник озвучки" else "видео"
-        val rows = ArrayList<List<VideoFrame>>(pieces.size)
-        for (p in pieces) {
-            g.yieldIfNeeded()
-            g.seek()
-            val t = System.nanoTime()
-            val got = try {
-                capture(donor, p.startMs, SyncFrameCapturePlan.shadowSparse(p.lengthMs))
-            } catch (e: SyncProbeFailure) {
-                g.check()
-                issue = side + ": " + e.issue.label
-                Diag.i("Player", "HikariSyncNet Fast: side=" + side + ", start=" + p.startMs +
-                    ", end=" + p.endExclusiveMs + ", issue=" + e.issue.name +
-                    ", readMs=" + (System.nanoTime() - t) / 1_000_000L)
-                return null
-            }
+        val cfg = if (donor) SyncFrameCapturePlan.sequentialFastDonor(p.lengthMs)
+            else SyncFrameCapturePlan.shadowSparse(p.lengthMs)
+        g.yieldIfNeeded()
+        g.seek()
+        val t = System.nanoTime()
+        val got = try {
+            capture(donor, p.startMs, cfg)
+        } catch (e: SyncProbeFailure) {
             g.check()
+            issue = side + ": " + e.issue.label
             Diag.i("Player", "HikariSyncNet Fast: side=" + side + ", start=" + p.startMs +
-                ", end=" + p.endExclusiveMs + ", frames=" + got.size + ", firstPts=" + got.firstOrNull()?.timeMs +
-                ", lastPts=" + got.lastOrNull()?.timeMs + ", readMs=" + (System.nanoTime() - t) / 1_000_000L)
-            if (got.isEmpty()) {
-                issue = side + ": нет кадров"
-                return null
-            }
-            rows += got
+                ", end=" + p.endExclusiveMs + ", issue=" + e.issue.name +
+                ", readMs=" + (System.nanoTime() - t) / 1_000_000L)
+            return null
         }
-        val real = WidePlayingPlan.mergeCoarseDonorFrames(span, pieces, rows)
+        g.check()
+        Diag.i("Player", "HikariSyncNet Fast: side=" + side + ", start=" + p.startMs +
+            ", end=" + p.endExclusiveMs + ", frames=" + got.size + ", firstPts=" + got.firstOrNull()?.timeMs +
+            ", lastPts=" + got.lastOrNull()?.timeMs + ", readMs=" + (System.nanoTime() - t) / 1_000_000L)
+        if (got.isEmpty()) {
+            issue = side + ": нет кадров"
+            return null
+        }
+        val real = if (donor) WidePlayingPlan.singleFastDonorFrames(p, got)
+            else WidePlayingPlan.mergeCoarseDonorFrames(p, listOf(p), listOf(got))
         if (real == null) {
             issue = side + ": не подтверждено покрытие фактических кадров"
             return null
@@ -63,8 +63,8 @@ internal suspend fun runFastWidePlaying(
 
     g.reserveLuma(reserve)
     try {
-        val picture = read(false, plan.picture, plan.picturePieces)
-        val donor = if (picture == null) null else read(true, plan.donorCoarse, plan.donorPieces)
+        val picture = read(false, plan.picture)
+        val donor = if (picture == null) null else read(true, plan.donorCoarse)
         val readMs = (System.nanoTime() - opened) / 1_000_000L
         if (picture == null || donor == null) {
             Diag.i("Player", "HikariSyncNet Fast: reads=" + g.usage().seeks + ", readMs=" + readMs +
@@ -77,8 +77,9 @@ internal suspend fun runFastWidePlaying(
             cancelled = { g.yieldIfNeeded(); g.isCancelled() })
         g.check()
         val ms = r.offsetMs?.takeIf { it.toLong() in plan.minCandidateMs..plan.maxCandidateMs }
-        Diag.i("Player", "HikariSyncNet Fast: reads=" + g.usage().seeks + ", readMs=" + readMs +
-            ", searchMs=" + (System.nanoTime() - t) / 1_000_000L + ", candidate=" + ms +
+        val usage = g.usage()
+        Diag.i("Player", "HikariSyncNet Fast: reads=" + usage.seeks + ", readMs=" + readMs +
+            ", decoded=" + usage.decoded + ", meteredBytes=" + usage.sourceBytes + ", searchMs=" + (System.nanoTime() - t) / 1_000_000L + ", candidate=" + ms +
             ", pairedFrames=" + r.pairedFrames + ", score=" + r.score +
             ", competingLag=" + r.competingOffsetMs + ", scoreLead=" + r.scoreLead +
             ", reason=" + r.reason + ", generation=" + key.generation)

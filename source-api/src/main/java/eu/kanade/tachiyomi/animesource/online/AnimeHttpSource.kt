@@ -70,7 +70,11 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * Default network client for doing requests.
      */
     open val client: OkHttpClient
-        get() = network.client
+        get() = network.sourceClient(id)
+
+    // Bind at this host entry point even if a legacy extension cached/cloned its own client.
+    // Reactive operators may execute outside the producer's coroutine.
+    private fun sourceBoundClient(): OkHttpClient = network.sourceClient(id, client)
 
     /**
      * Generates a unique ID for the source based on the provided [name], [lang] and
@@ -118,7 +122,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         ReplaceWith("getPopularAnime"),
     )
     override fun fetchPopularAnime(page: Int): Observable<AnimesPage> {
-        return client.newCall(popularAnimeRequest(page))
+        return sourceBoundClient().newCall(popularAnimeRequest(page))
             .asObservableSuccess()
             .map { response ->
                 popularAnimeParse(response)
@@ -154,7 +158,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     override fun fetchSearchAnime(page: Int, query: String, filters: AnimeFilterList): Observable<AnimesPage> {
         return Observable.defer {
             try {
-                client.newCall(searchAnimeRequest(page, query, filters)).asObservableSuccess()
+                sourceBoundClient().newCall(searchAnimeRequest(page, query, filters)).asObservableSuccess()
             } catch (e: NoClassDefFoundError) {
                 // RxJava doesn't handle Errors, which tends to happen during global searches
                 // if an old extension using non-existent classes is still around
@@ -192,7 +196,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         ReplaceWith("getLatestUpdates"),
     )
     override fun fetchLatestUpdates(page: Int): Observable<AnimesPage> {
-        return client.newCall(latestUpdatesRequest(page))
+        return sourceBoundClient().newCall(latestUpdatesRequest(page))
             .asObservableSuccess()
             .map { response ->
                 latestUpdatesParse(response)
@@ -227,7 +231,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
 
     @Deprecated("Use the non-RxJava API instead", replaceWith = ReplaceWith("getAnimeDetails"))
     override fun fetchAnimeDetails(anime: SAnime): Observable<SAnime> {
-        return client.newCall(animeDetailsRequest(anime))
+        return sourceBoundClient().newCall(animeDetailsRequest(anime))
             .asObservableSuccess()
             .map { response ->
                 animeDetailsParse(response).apply { initialized = true }
@@ -271,7 +275,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      */
     override suspend fun fetchRelatedAnimeList(anime: SAnime): List<SAnime> = coroutineScope {
         async {
-            client.newCall(relatedAnimeListRequest(anime))
+            sourceBoundClient().newCall(relatedAnimeListRequest(anime))
                 .execute()
                 .let { response ->
                     relatedAnimeListParse(response)
@@ -314,7 +318,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
 
     @Deprecated("Use the non-RxJava API instead", replaceWith = ReplaceWith("getEpisodeList"))
     override fun fetchEpisodeList(anime: SAnime): Observable<List<SEpisode>> {
-        return client.newCall(episodeListRequest(anime))
+        return sourceBoundClient().newCall(episodeListRequest(anime))
             .asObservableSuccess()
             .map { response ->
                 episodeListParse(response)
@@ -355,7 +359,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * @return the seasons for the anime.
      */
     override suspend fun getSeasonList(anime: SAnime): List<SAnime> {
-        return client.newCall(seasonListRequest(anime))
+        return sourceBoundClient().newCall(seasonListRequest(anime))
             .awaitSuccess()
             .let { response ->
                 seasonListParse(response)
@@ -393,7 +397,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * @return the hosters for the episode.
      */
     override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
-        return client.newCall(hosterListRequest(episode))
+        return sourceBoundClient().newCall(hosterListRequest(episode))
             .awaitSuccess()
             .let { response ->
                 hosterListParse(response)
@@ -429,7 +433,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * @return the videos for the hoster.
      */
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
-        return client.newCall(videoListRequest(hoster))
+        return sourceBoundClient().newCall(videoListRequest(hoster))
             .awaitSuccess()
             .let { response ->
                 videoListParse(response, hoster)
@@ -484,7 +488,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
 
     @Deprecated("Use the non-RxJava API instead", replaceWith = ReplaceWith("getVideoList"))
     override fun fetchVideoList(episode: SEpisode): Observable<List<Video>> {
-        return client.newCall(videoListRequest(episode))
+        return sourceBoundClient().newCall(videoListRequest(episode))
             .asObservableSuccess()
             .map { response ->
                 videoListParse(response)
@@ -549,7 +553,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
 
     @Deprecated("Use the non-RxJava API instead", replaceWith = ReplaceWith("getVideoUrl"))
     open fun fetchVideoUrl(video: Video): Observable<String> {
-        return client.newCall(videoUrlRequest(video))
+        return sourceBoundClient().newCall(videoUrlRequest(video))
             .asObservableSuccess()
             .map { videoUrlParse(it) }
     }
@@ -583,7 +587,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         request: Request,
         listener: ProgressListener,
     ): Response {
-        return client.newCachelessCallWithProgress(request, listener)
+        return sourceBoundClient().newCachelessCallWithProgress(request, listener)
             .awaitSuccess()
     }
 
@@ -593,7 +597,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     ): Long {
         val headers = Headers.Builder().addAll(video.headers ?: headers).add("Range", "bytes=0-1").build()
         val request = GET(video.videoUrl, headers)
-        val response = client.newCall(request).execute()
+        val response = sourceBoundClient().newCall(request).execute()
         // parse the response headers to get the size of the video, in particular the content-range header
         val contentRange = response.header("Content-Range")
         if (contentRange != null) {

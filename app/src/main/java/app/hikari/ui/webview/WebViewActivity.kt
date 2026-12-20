@@ -13,6 +13,7 @@ import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -40,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -55,6 +57,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebViewCompat
 import app.hikari.container
+import app.hikari.catalog.Shikimori
+import app.hikari.net.SOURCE_WEBVIEW_UNSUPPORTED
+import app.hikari.net.filteredTunnel
+import java.io.ByteArrayInputStream
 import app.hikari.sources.HikariSource
 import app.hikari.sources.HikariWebSession
 import app.hikari.ui.components.GlassIconButton
@@ -76,6 +82,13 @@ class WebViewActivity : ComponentActivity() {
         val c = applicationContext.container
         val sourceId = intent.getLongExtra(EXTRA_SOURCE, -1L).takeIf { it != -1L }
         val title = intent.getStringExtra(EXTRA_TITLE)
+        val scopedSource = sourceId?.takeUnless { it == Shikimori.SOURCE_ID }
+        fun routeAllowed(): Boolean = scopedSource?.let(c.net::sourceWebViewAllowed) ?: true
+        if (!routeAllowed()) {
+            Toast.makeText(this, SOURCE_WEBVIEW_UNSUPPORTED, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val source = sourceId?.let(c.sources::get)
         val hikariLogin = intent.getBooleanExtra(EXTRA_HIKARI_LOGIN, false)
         val hikari = if (hikariLogin) {
@@ -98,6 +111,15 @@ class WebViewActivity : ComponentActivity() {
 
         setContent {
             val settings by c.settings.state.collectAsStateWithLifecycle()
+            val systemVpn by c.net.systemVpnActive.collectAsStateWithLifecycle()
+            val permitted = (scopedSource == null || !settings.network.forSystemVpn(systemVpn).filteredTunnel) &&
+                session?.isRouteAllowed() != false
+            LaunchedEffect(permitted) {
+                if (!permitted) {
+                    Toast.makeText(this@WebViewActivity, SOURCE_WEBVIEW_UNSUPPORTED, Toast.LENGTH_LONG).show()
+                    finish()
+                }
+            }
             val dark = rememberIsDark(settings)
             DisposableEffect(dark) {
                 val style = if (dark) {
@@ -109,7 +131,8 @@ class WebViewActivity : ComponentActivity() {
                 onDispose {}
             }
             HikariTheme(settings) {
-                WebViewScreen(url = url, headers = headers, title = title, session = session, onClose = ::finish)
+                if (permitted) WebViewScreen(url = url, headers = headers, title = title, session = session,
+                    routeAllowed = { routeAllowed() && session?.isRouteAllowed() != false }, onClose = ::finish)
             }
         }
     }
@@ -138,6 +161,7 @@ private fun WebViewScreen(
     headers: Map<String, String>,
     title: String?,
     session: HikariWebSession?,
+    routeAllowed: () -> Boolean,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -159,7 +183,9 @@ private fun WebViewScreen(
             onBack = { if (canGoBack) webView?.goBack() else onClose() },
         ) {
             GlassIconButton(Icons.Rounded.Refresh, "Обновить", {
-                if (rendererGone) {
+                if (!routeAllowed()) {
+                    onClose()
+                } else if (rendererGone) {
                     rendererGone = false
                     loading = true
                     progress = 0f
@@ -168,6 +194,7 @@ private fun WebViewScreen(
             }, size = 42.dp)
             if (session == null) GlassIconButton(Icons.Rounded.OpenInBrowser, "Открыть в браузере", {
                 try {
+                    if (!routeAllowed()) throw ActivityNotFoundException()
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
                 } catch (_: ActivityNotFoundException) {
                     Toast.makeText(context, "Нет приложения для открытия ссылки", Toast.LENGTH_SHORT).show()
@@ -186,6 +213,7 @@ private fun WebViewScreen(
                     modifier = Modifier.fillMaxSize().navigationBarsPadding().clip(MaterialTheme.shapes.extraSmall),
                     factory = { ctx ->
                         val host = FrameLayout(ctx)
+                        if (!routeAllowed()) return@AndroidView host
                         WebView(ctx).apply {
                             if (session != null) WebViewCompat.setProfile(this, session.profileName)
                             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -216,7 +244,14 @@ private fun WebViewScreen(
                                 }
                             }
                             webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                    if (routeAllowed()) return null
+                                    return WebResourceResponse("text/plain", "UTF-8", 403, "Route changed", emptyMap(),
+                                        ByteArrayInputStream(ByteArray(0)))
+                                }
+
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                    if (!routeAllowed()) return true
                                     if (session != null) return !session.allowsNavigation(request.url.toString())
                                     val scheme = request.url.scheme?.lowercase()
                                     if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data") return false
@@ -227,6 +262,10 @@ private fun WebViewScreen(
 
                                 override fun onPageStarted(view: WebView, pageUrl: String?, favicon: Bitmap?) {
                                     if (webView !== view) return
+                                    if (!routeAllowed()) {
+                                        view.stopLoading()
+                                        return
+                                    }
                                     loading = true
                                     pageUrl?.let { currentUrl = it }
                                     canGoBack = view.canGoBack()
@@ -262,7 +301,7 @@ private fun WebViewScreen(
                             val extra = headers.filterKeys { !it.equals("user-agent", ignoreCase = true) }
                             webView = this
                             host.addView(this)
-                            loadUrl(url, extra)
+                            if (routeAllowed()) loadUrl(url, extra)
                         }
                         host
                     },

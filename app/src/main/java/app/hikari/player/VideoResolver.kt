@@ -4,6 +4,7 @@ import app.hikari.sora.SoraSource
 import app.hikari.sources.HikariSource
 
 import eu.kanade.tachiyomi.animesource.AnimeSource
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SEpisode
@@ -38,7 +39,7 @@ object VideoResolver {
         found
     }
 
-    suspend fun hosters(source: AnimeSource, episode: SEpisode): List<Hoster> {
+    suspend fun hosters(source: AnimeSource, episode: SEpisode): List<Hoster> = SourceRequestScope.withSource(source.id) {
         if (hasHosters(source)) {
             val list = try {
                 source.getHosterList(episode)
@@ -48,34 +49,34 @@ object VideoResolver {
                 hosterSupport[source.javaClass] = false
                 null
             }
-            if (list != null) return if (source is AnimeHttpSource) with(source) { list.sortHosters() } else list
+            if (list != null) return@withSource if (source is AnimeHttpSource) with(source) { list.sortHosters() } else list
         }
         val videos = source.getVideoList(episode)
         val sorted = if (source is AnimeHttpSource) with(source) { videos.sortVideos() } else videos
-        return sorted.toHosterList()
+        sorted.toHosterList()
     }
 
     private const val NOT_USED = "Not used"
 
-    suspend fun videos(source: AnimeSource, hoster: Hoster): List<Video> {
-        hoster.videoList?.let { return it }
+    suspend fun videos(source: AnimeSource, hoster: Hoster): List<Video> = SourceRequestScope.withSource(source.id) {
+        hoster.videoList?.let { return@withSource it }
         val list = source.getVideoList(hoster)
-        return if (source is AnimeHttpSource) with(source) { list.sortVideos() } else list
+        if (source is AnimeHttpSource) with(source) { list.sortVideos() } else list
     }
 
     /** Returns a playable video or null when the source could not resolve it. */
-    suspend fun resolve(source: AnimeSource, video: Video): Video? {
-        if (source is HikariSource) return source.resolveVideo(video)
+    suspend fun resolve(source: AnimeSource, video: Video): Video? = SourceRequestScope.withSource(source.id) {
+        if (source is HikariSource) return@withSource source.resolveVideo(video)
         var result = video
         if (source is AnimeHttpSource) {
             if (result.videoUrl == "null") {
                 result.videoUrl = source.getVideoUrl(result)
             }
             if (!result.initialized) {
-                result = source.resolveVideo(result) ?: return null
+                result = source.resolveVideo(result) ?: return@withSource null
             }
         }
-        return result.takeIf { it.videoUrl.isNotBlank() && it.videoUrl != "null" }
+        result.takeIf { it.videoUrl.isNotBlank() && it.videoUrl != "null" }
     }
 
     fun headersFor(source: AnimeSource, video: Video): Headers =

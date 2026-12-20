@@ -73,6 +73,9 @@ internal fun runPlayingSync(key:ShadowKey,g:ShadowGuard,s:PlayingStreams):Playin
     val parent=currentCoroutineContext()[Job]!!
     val watcher=launch(Dispatchers.Default){while(isActive){delay(100);if(g.isCancelled()){parent.cancel();break}}}
     try {
+        fun routedVideo(donor: Boolean) = s.context.container.videoClientFor(
+            (if (donor) s.donor else s.picture).choice.sourceId,
+        )
         val model=V4Default.load(s.context.assets.open(V4Default.ASSET))
         val ek=AutoEvidence.Key("v:"+key.session,"d:"+key.session,s.episode,"p:"+key.session,key.generation)
         s.fastWidePlan?.let { plan ->
@@ -80,7 +83,7 @@ internal fun runPlayingSync(key:ShadowKey,g:ShadowGuard,s:PlayingStreams):Playin
             val pictureSegments = SyncSegmentReuse()
             val donorSegments = SyncSegmentReuse()
             return@runBlocking runFastWidePlaying(ek, g, plan, model) { donor, start, cfg ->
-                captureSyncFrames(s.context, if (donor) s.donor else s.picture, s.context.container.videoClient,
+                captureSyncFrames(s.context, if (donor) s.donor else s.picture, routedVideo(donor),
                     if (donor) s.donorHls else s.pictureHls, start, torrentClient = s.torrent, limit = wideBudget,
                     reportProbeIssues = true, plan = cfg, shadowDispatcher = decoderDispatcher,
                     shadowPrerollMs = if (donor) 4_000L else 0L,
@@ -94,7 +97,7 @@ internal fun runPlayingSync(key:ShadowKey,g:ShadowGuard,s:PlayingStreams):Playin
             val donorSegments = SyncSegmentReuse()
             return@runBlocking try {
                 runSingleWidePlaying(ek,g,plan,model) { donor,start,cfg ->
-                captureSyncFrames(s.context,if(donor)s.donor else s.picture,s.context.container.videoClient,
+                captureSyncFrames(s.context,if(donor)s.donor else s.picture,routedVideo(donor),
                     if(donor)s.donorHls else s.pictureHls,start,torrentClient=s.torrent,limit=wideBudget,
                     reportProbeIssues=true,plan=cfg,shadowDispatcher=decoderDispatcher,
                     shadowPrerollMs=if (donor && cfg.shadowMode==ShadowFrameMode.SPARSE) 4_000L else 0L,
@@ -109,7 +112,7 @@ internal fun runPlayingSync(key:ShadowKey,g:ShadowGuard,s:PlayingStreams):Playin
         s.widePlan?.let { plan ->
             val wideBudget=SyncReadLimit(g.policy.maxSourceBytes,g)
             return@runBlocking runWidePlaying(ek,g,plan,model) { donor,start,cfg ->
-                captureSyncFrames(s.context,if(donor)s.donor else s.picture,s.context.container.videoClient,
+                captureSyncFrames(s.context,if(donor)s.donor else s.picture,routedVideo(donor),
                     if(donor)s.donorHls else s.pictureHls,start,torrentClient=s.torrent,limit=wideBudget,
                     reportProbeIssues=true,plan=cfg,shadowDispatcher=decoderDispatcher,
                     shadowPrerollMs=if (donor && cfg.shadowMode==ShadowFrameMode.SPARSE) 4_000L else 0L, shadowPacedWallTime=true)
@@ -124,7 +127,7 @@ internal fun runPlayingSync(key:ShadowKey,g:ShadowGuard,s:PlayingStreams):Playin
             g.seek()
             val plan=SyncFrameCapturePlan(width,COARSE_SYNC_FRAME_STEP_MS,7_500L,lateOpening=true,lateStartMs=start)
             var f=emptyList<VideoFrame>()
-            captureSyncFrames(s.context,if(isDonor)s.donor else s.picture,s.context.container.videoClient,
+            captureSyncFrames(s.context,if(isDonor)s.donor else s.picture,routedVideo(isDonor),
                 if(isDonor)s.donorHls else s.pictureHls,start,torrentClient=s.torrent,limit=budget,
                 reportProbeIssues=true, plan=plan,onOpeningDetails={f=it},shadowDispatcher=decoderDispatcher)
             g.check()

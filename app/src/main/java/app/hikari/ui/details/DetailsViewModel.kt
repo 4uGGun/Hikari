@@ -1,5 +1,6 @@
 package app.hikari.ui.details
 
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import android.graphics.drawable.Drawable
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.ViewModel
@@ -278,7 +279,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
                     val candidates = if (season != null && seasonUrl != null) {
                         val seasonKey = id to seasonUrl
                         watchSeasonCache[seasonKey] ?: watchProbeQueue.probe(option.sourceId, 8_000) {
-                            withContext(Dispatchers.IO) { source.getEpisodeList(season) }
+                            withContext(Dispatchers.IO) { SourceRequestScope.withSource(source.id) { source.getEpisodeList(season) } }
                         }.value?.also { if (it.isNotEmpty()) watchSeasonCache[seasonKey] = it }
                     } else {
                         withContext(Dispatchers.Default) { option.episodes.sortedForWatching().map { it.toSEpisode() } }
@@ -742,7 +743,7 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
         var updated = anime
         var detailsError: Throwable? = null
         try {
-            val details = source.getAnimeDetails(anime.toSAnime())
+            val details = SourceRequestScope.withSource(source.id) { source.getAnimeDetails(anime.toSAnime()) }
             updated = c.library.applyDetails(anime, details)
         } catch (e: CancellationException) {
             throw e
@@ -750,9 +751,9 @@ class DetailsViewModel(private val c: AppContainer, private val animeId: Long) :
             detailsError = e
         }
         val seasons = if (updated.fetchType == AnimeEntity.FETCH_SEASONS) {
-            source.getSeasonList(updated.toSAnime()).also { optionSeasons[anime.id] = it }
+            SourceRequestScope.withSource(source.id) { source.getSeasonList(updated.toSAnime()) }.also { optionSeasons[anime.id] = it }
         } else {
-            val episodes = source.getEpisodeList(updated.toSAnime())
+            val episodes = SourceRequestScope.withSource(source.id) { source.getEpisodeList(updated.toSAnime()) }
             val added = c.library.syncEpisodes(anime.id, episodes)
             if (manual && added > 0) _messages.send("Новых серий: $added")
             null

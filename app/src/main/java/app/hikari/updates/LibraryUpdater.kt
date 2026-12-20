@@ -1,5 +1,6 @@
 package app.hikari.updates
 
+import eu.kanade.tachiyomi.network.SourceRequestScope
 import app.hikari.catalog.Shikimori
 import app.hikari.data.LibraryRepository
 import app.hikari.data.SettingsRepository
@@ -89,7 +90,7 @@ class LibraryUpdater(
                 permits.withPermit {
                     try {
                         val source = sources.await(anime.source) ?: error("источник не установлен")
-                        library.syncEpisodes(anime.id, source.getEpisodeList(anime.toSAnime()))
+                        library.syncEpisodes(anime.id, SourceRequestScope.withSource(source.id) { source.getEpisodeList(anime.toSAnime()) })
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {

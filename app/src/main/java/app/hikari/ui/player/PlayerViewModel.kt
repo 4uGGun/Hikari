@@ -90,6 +90,8 @@ data class Playback(
     val restrictedClient: OkHttpClient? = null,
     val mix: IncluderMix? = null,
     val resumePlaying: Boolean = true,
+    /** Origin of the picture, distinct from the donor ID and the restricted-client flag. */
+    val mediaSourceId: Long? = null,
 )
 
 internal enum class FailedMixSide { Audio, Picture }
@@ -242,7 +244,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
      * extension's rate limits and Cloudflare interceptors would slow down every HLS segment.
      * Cookies are shared through the common cookie jar.
      */
-    private fun videoClient(src: AnimeSource): OkHttpClient = (src as? HikariSource)?.mediaClient ?: c.videoClient
+    private fun videoClient(src: AnimeSource): OkHttpClient = (src as? HikariSource)?.mediaClient ?: c.videoClientFor(src.id)
 
     /** Client for TorrServer streams: the video and its dub and subtitle files at once, without a limit per host. */
     val torrentStreamClient: OkHttpClient
@@ -741,6 +743,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
      */
     private fun inspectTorrents(hosters: List<HosterItem>) {
         val src = source
+        if (!c.net.sourceTorrentAllowed(src?.id)) return
         hosters.forEach { item ->
             item.videos.orEmpty().forEach { video ->
                 val url = video.videoUrl
@@ -752,7 +755,9 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
                 viewModelScope.launch {
                     val full = inspectPermits.withPermit {
                         try {
-                            val client = (src as? AnimeHttpSource)?.client ?: c.network.client
+                            if (!c.net.sourceTorrentAllowed(src?.id)) return@withPermit quick
+                            val client = (src as? AnimeHttpSource)?.let { c.network.sourceClient(it.id, it.client) }
+                                ?: c.videoClientFor(src?.id)
                             val headers = src?.let { VideoResolver.headersFor(it, video) } ?: okhttp3.Headers.headersOf()
                             c.torrentInspector.inspect(quick, url, client, headers)
                         } catch (e: CancellationException) {
@@ -845,12 +850,20 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         is ResolvedVideo.Failed -> result.problem
     }
 
+    private fun isAppRoutableMedia(url: String): Boolean =
+        url.startsWith("http://", true) || url.startsWith("https://", true)
+
     /** Hands the video to the player. Returns null on success or the reason the stream is unusable. */
     private suspend fun startPlayback(h: Int, v: Int, video: Video, startMs: Long): PlaybackProblem? {
         val src = source ?: return PlaybackProblem.SourceMissing
         val ep = _state.value.episode ?: return PlaybackProblem.Unknown
         val hosterName = _state.value.hosters.getOrNull(h)?.name ?: "сервер"
         // A torrent of a torrent extension plays as a stream of TorrServer; the list keeps the magnet link.
+        if (!c.net.sourceTorrentAllowed(src.id) &&
+            (TorrServerClient.isTorrent(video.videoUrl) || TorrServerClient.streamTarget(video.videoUrl) != null))
+            return PlaybackProblem.SourceTorrentRouting
+        if (c.net.filteredSourceRouting() && !isAppRoutableMedia(video.videoUrl))
+            return PlaybackProblem.SourceMediaRouting
         val playable = if (TorrServerClient.isTorrent(video.videoUrl)) {
             torrentStream(video, (src as? HikariSource)?.takeIf { it.usesTorrents }) ?: return lastTorrentProblem
         } else {
@@ -874,6 +887,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
             headers = headers.names().associateWith { name -> headers.values(name).joinToString(", ") },
             startPositionMs = startMs, hosterIndex = h, videoIndex = v, mimeType = mime,
             restrictedClient = (src as? HikariSource)?.mediaClient?.takeUnless { torrent },
+            mediaSourceId = src.id,
             selectAudioUrl = playable.audioTracks.lastOrNull { a -> externalAudio.any { it.url == a.url } }?.url,
         )
         val mix = if (rememberedPair != null && _state.value.playback == null) restorePair(pb) else null
@@ -1185,6 +1199,11 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
             is ResolvedVideo.Ready -> result.video
             is ResolvedVideo.Failed -> throw MixFailure(result.problem.message)
         }
+        if (!c.net.sourceTorrentAllowed(src.id) &&
+            (TorrServerClient.isTorrent(resolved.videoUrl) || TorrServerClient.streamTarget(resolved.videoUrl) != null))
+            throw MixFailure(app.hikari.net.SOURCE_TORRENT_UNSUPPORTED)
+        if (c.net.filteredSourceRouting() && !isAppRoutableMedia(resolved.videoUrl))
+            throw MixFailure(PlaybackProblem.SourceMediaRouting.message)
         if (TorrServerClient.isTorrent(resolved.videoUrl)) {
             if (!holdsTorrServer) {
                 holdsTorrServer = true

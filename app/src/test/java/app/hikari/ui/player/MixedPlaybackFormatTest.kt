@@ -65,6 +65,14 @@ class MixedPlaybackFormatTest {
         assertTrue(checkStream("movie.mp4", "#EXTM3U\n", "video/mp4", code = 403) is Result.Broken)
     }
 
+    @Test fun decoderRecoveryResumesFromActualPositionAndHonorsPause() {
+        val active = playback.copy(startPositionMs = 20_000L, resumePlaying = true)
+        val retry = active.atDecoderFailure(3_000L, false)
+        assertEquals(active.copy(startPositionMs = 3_000L, resumePlaying = false), retry)
+        assertEquals(0L, active.atDecoderFailure(0L, true).startPositionMs)
+        assertEquals(20_000L, active.atDecoderFailure(androidx.media3.common.C.TIME_UNSET, true).startPositionMs)
+    }
+
     @Test fun normalKnownPlaybackStillSkipsPreflight() {
         assertEquals(Result.Playable(MimeTypes.VIDEO_MP4), checkStream("movie.mp4", "", "text/plain", verify = false))
         assertTrue(requests.isEmpty())

@@ -3,6 +3,7 @@
 package app.hikari.ui.player
 
 import android.os.Looper
+import androidx.compose.runtime.MutableState
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -25,7 +26,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.hikari.AppContainer
 import app.hikari.TestApp
 import eu.kanade.tachiyomi.animesource.model.Video
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.OkHttpClient
@@ -49,7 +49,7 @@ import java.util.zip.GZIPInputStream
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], application = TestApp::class)
 class PlayerSyncRuntimeTest {
-    @Test fun firstManualDelayKeepsSecondSameLanguageDubThroughActualPlayerHandoff() {
+    @Test fun absoluteSignedOffsetKeepsPositionPauseAndSecondSameLanguageDub() {
         val pictureBytes = javaClass.getResourceAsStream("/includer/picture.mp4")!!.use { it.readBytes() }
         // Generated PCM, not a licensed stream: 3 s of 400 Hz + 800 Hz, each in its own
         // Matroska track at 8 kHz, with the same Russian language tag.
@@ -116,28 +116,37 @@ class PlayerSyncRuntimeTest {
             @Suppress("UNCHECKED_CAST")
             val state = vm.field("_state").get(vm) as MutableStateFlow<PlayerState>
             state.value = PlayerState(playback = pb)
-            activity.field("player").set(activity, player)
+            @Suppress("UNCHECKED_CAST")
+            val playerState = activity.field("mainPlayer\$delegate").get(activity) as MutableState<ExoPlayer?>
+            playerState.value = player
             activity.field("current").set(activity, pb)
             activity.field("activeSyncTrack").set(activity, requireNotNull(activity.invoke("syncTrackNow")))
-            activity.field("alignment").set(activity, Job().also { it.complete() })
-            activity.invoke("refreshSyncControls")
             player.addListener(listener)
             val actions = activity.field("actions").get(activity) as PlayerActions
-            assertTrue(actions.canAdjustAudioSync)
-            actions.applyManualAudioOffset(pb.token, -50, actions.audioSyncTrackGeneration)
-            waitFor("separate playback after manual Apply", player) {
+            val apply = activity.javaClass.getDeclaredMethod("applyPlaybackOffset",
+                Playback::class.java, Long::class.javaPrimitiveType).apply { isAccessible = true }
+            assertEquals(false, apply.invoke(activity, pb.copy(token = 2), 4_850L))
+            assertEquals(0L, actions.appliedAudioOffsetMs)
+            assertEquals(true, apply.invoke(activity, pb, -50L))
+            waitFor("separate playback after the signed result", player) {
                 actions.separateAudio?.playerError?.let { throw it }
                 player.playbackState == Player.STATE_READY &&
-                    actions.separateAudio?.playbackState == Player.STATE_READY && actions.canAdjustAudioSync
+                    actions.separateAudio?.playbackState == Player.STATE_READY
             }
             val sound = requireNotNull(actions.separateAudio)
-            assertTrue(actions.manualAudioSync)
             assertEquals(-50L, actions.appliedAudioOffsetMs)
             assertEquals(800L, player.currentPosition)
             assertEquals(750L, sound.currentPosition)
             assertEquals(second.language, sound.currentTracks.selectedAudioFormat()?.language)
             assertEquals(second.id?.removePrefix("1:"), sound.currentTracks.selectedAudioFormat()?.id)
             assertFalse(player.playWhenReady)
+            assertEquals(true, apply.invoke(activity, pb, 50L))
+            waitFor("opposite absolute shift", player) { sound.currentPosition == 850L }
+            assertEquals(50L, actions.appliedAudioOffsetMs)
+            assertEquals(800L, player.currentPosition)
+            assertEquals(second.id?.removePrefix("1:"), sound.currentTracks.selectedAudioFormat()?.id)
+            assertFalse(player.playWhenReady)
+            assertEquals(pb, state.value.playback)
         } finally {
             player.removeListener(listener)
             activity.invoke("clearIncluder", Boolean::class.javaPrimitiveType!!, false)

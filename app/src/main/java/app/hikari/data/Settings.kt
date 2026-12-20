@@ -881,8 +881,8 @@ class SettingsRepository(context: Context, private val scope: CoroutineScope) {
         const val MAX_OPENED = 80
         val SHORTS_LENGTHS_SECONDS = setOf(30, 60, 120, 300)
 
-        /** Values tied to this device: a folder permission and the time of its last backup. */
-        val NOT_BACKED_UP = setOf("backup_folder", "last_backup_at", "auto_backup", "incognito")
+        /** Device-bound values and retired settings that must not return through old backups. */
+        val NOT_BACKED_UP = setOf("backup_folder", "last_backup_at", "auto_backup", "incognito", "player_engine")
 
         fun decodeOpened(raw: String): Map<String, Long> = raw.split(';').mapNotNull { part ->
             val id = part.substringBefore('=', "").takeIf { it.isNotBlank() } ?: return@mapNotNull null

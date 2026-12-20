@@ -327,6 +327,20 @@ fun PlayerScreen(
     var unlockTick by remember { mutableIntStateOf(0) }
     var muted by remember { mutableStateOf(false) }
 
+    val quickSyncing = actions.quickSyncing
+    var sawQuickSync by remember(state.playback?.token) { mutableStateOf(false) }
+    var quickSyncResult by remember(state.playback?.token) { mutableStateOf("") }
+    LaunchedEffect(state.playback?.token, quickSyncing) {
+        if (quickSyncing) {
+            sawQuickSync = true
+            quickSyncResult = ""
+        } else if (sawQuickSync) {
+            sawQuickSync = false
+            quickSyncResult = actions.syncStatus
+            delay(5_000)
+            quickSyncResult = ""
+        }
+    }
     val error = state.error?.takeIf { state.status == null }
     // A torrent is loading until its picture shows: the speed and the peers stay under the spinner till then (the
     // player may stop buffering a moment before, while the dubs and the first frames are still on their way).
@@ -336,7 +350,7 @@ fun PlayerScreen(
         // Playing on for seconds: it has started, whatever the frame news.
         !(snapshot.isPlaying && snapshot.position > state.playback.startPositionMs + 3_000)
     val loading = error == null && !state.awaitingTorrentChoice &&
-        (state.status != null || state.playback == null || (snapshot.buffering && snapshot.playWhenReady) || torrentOpening)
+        (quickSyncing || state.status != null || state.playback == null || (snapshot.buffering && snapshot.playWhenReady) || torrentOpening)
     val seekStepMs = settings.seekStepSec.coerceAtLeast(1) * 1000L
     var nextUpDismissed by remember { mutableStateOf<String?>(null) }
     // The episode is over with «Автовоспроизведение»: the countdown to the next one (the ending has its own corner).
@@ -481,6 +495,7 @@ fun PlayerScreen(
         shortsMode = shortsMode,
         onPlayPause = {
             if (!shortsMode || shortsReady) {
+                actions.beforeUserPlayPause()
                 when {
                     snapshot.ended -> player.seekTo(0).also { player.play() }
                     player.isPlaying -> player.pause()
@@ -528,6 +543,7 @@ fun PlayerScreen(
                 resizeMode = ResizeModes[resizeIndex].first,
                 subtitleScale = settings.subtitleScale,
                 raiseSubtitles = controlsVisible && !inPip && !locked,
+                onBound = actions::onVideoOutputBound,
             )
         }
         if (shortsMode && !shortsReady) {
@@ -565,7 +581,12 @@ fun PlayerScreen(
                 },
                 onSeekBy = ::seekBy,
                 onSeekTo = { if (!shortsMode || shortsReady) player.seekTo(it) },
-                onTogglePlay = { if (!shortsMode || shortsReady) { if (player.isPlaying) player.pause() else player.play() } },
+                onTogglePlay = {
+                    if (!shortsMode || shortsReady) {
+                        actions.beforeUserPlayPause()
+                        if (player.isPlaying) player.pause() else player.play()
+                    }
+                },
                 onResize = ::cycleResize,
                 onShortsSwipe = onShortsSwipe,
                 onBoost = { start ->
@@ -587,7 +608,7 @@ fun PlayerScreen(
             ) {
                 Controls(
                     env = env,
-                    showCenter = error == null && !state.awaitingTorrentChoice && (!shortsMode || shortsReady),
+                    showCenter = !quickSyncing && error == null && !state.awaitingTorrentChoice && (!shortsMode || shortsReady),
                     onSeekTo = { player.seekTo(it) },
                     onScrubbing = {
                         scrubbing = it
@@ -618,7 +639,9 @@ fun PlayerScreen(
                 ) {
                     GradientSpinner(Modifier.size(64.dp))
                     // A torrent that buffers says how many peers send it and how fast.
-                    (state.status ?: state.torrentStats?.takeIf { snapshot.buffering || torrentOpening })?.let {
+                    val loadingLabel = if (quickSyncing) "Синхронизируем озвучку…"
+                        else state.status ?: state.torrentStats?.takeIf { snapshot.buffering || torrentOpening }
+                    loadingLabel?.let {
                         Spacer(Modifier.height(16.dp))
                         Text(
                             it,
@@ -635,6 +658,18 @@ fun PlayerScreen(
                         )
                     }
                 }
+            }
+
+            if (!locked && !quickSyncing && quickSyncResult.isNotBlank()) {
+                Text(
+                    quickSyncResult,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 72.dp, start = 16.dp, end = 16.dp)
+                        .widthIn(max = 420.dp).clip(RoundedCornerShape(18.dp))
+                        .background(Color.Black.copy(alpha = 0.8f)).padding(horizontal = 14.dp, vertical = 8.dp),
+                )
             }
 
             // A locked screen shows only the countdown to the next episode, without buttons.
@@ -782,7 +817,9 @@ private fun LockedLayer(unlockVisible: Boolean, onTap: () -> Unit, onUnlock: () 
 }
 
 @Composable
-private fun VideoSurface(player: Player, resizeMode: Int, subtitleScale: Float, raiseSubtitles: Boolean) {
+private fun VideoSurface(
+    player: Player, resizeMode: Int, subtitleScale: Float, raiseSubtitles: Boolean, onBound: (Player) -> Unit,
+) {
     AndroidView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
@@ -800,6 +837,8 @@ private fun VideoSurface(player: Player, resizeMode: Int, subtitleScale: Float, 
             }
         },
         update = { view ->
+            if (view.player !== player) view.player = player
+            onBound(player)
             view.resizeMode = resizeMode
             view.subtitleView?.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subtitleScale)
             view.subtitleView?.setBottomPaddingFraction(if (raiseSubtitles) 0.2f else SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION)

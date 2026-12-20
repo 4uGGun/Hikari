@@ -10,10 +10,12 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -35,13 +37,16 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -142,6 +147,8 @@ private fun WebViewScreen(
     var pageTitle by remember { mutableStateOf(title) }
     var currentUrl by remember { mutableStateOf(url) }
     var canGoBack by remember { mutableStateOf(false) }
+    var rendererGone by remember { mutableStateOf(false) }
+    var viewGeneration by remember { mutableStateOf(0) }
 
     BackHandler(enabled = canGoBack) { webView?.goBack() }
 
@@ -151,7 +158,14 @@ private fun WebViewScreen(
             subtitle = Uri.parse(currentUrl).host ?: currentUrl,
             onBack = { if (canGoBack) webView?.goBack() else onClose() },
         ) {
-            GlassIconButton(Icons.Rounded.Refresh, "Обновить", { webView?.reload() }, size = 42.dp)
+            GlassIconButton(Icons.Rounded.Refresh, "Обновить", {
+                if (rendererGone) {
+                    rendererGone = false
+                    loading = true
+                    progress = 0f
+                    viewGeneration++
+                } else webView?.reload()
+            }, size = 42.dp)
             if (session == null) GlassIconButton(Icons.Rounded.OpenInBrowser, "Открыть в браузере", {
                 try {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
@@ -166,72 +180,110 @@ private fun WebViewScreen(
                 ProgressLine(progress, Modifier.fillMaxWidth(), height = 3.dp, track = MaterialTheme.colorScheme.surfaceContainer)
             }
         }
-        AndroidView(
-            modifier = Modifier.fillMaxSize().navigationBarsPadding().clip(MaterialTheme.shapes.extraSmall),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    if (session != null) WebViewCompat.setProfile(this, session.profileName)
-                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                    if (session == null) {
-                        setDefaultSettings()
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    } else {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        session.cookies.setAcceptThirdPartyCookies(this, false)
-                    }
-                    settings.setSupportMultipleWindows(false)
-                    headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.let {
-                        settings.userAgentString = it.value
-                    }
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView, newProgress: Int) {
-                            progress = newProgress / 100f
-                        }
+        Box(Modifier.fillMaxSize()) {
+            key(viewGeneration) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize().navigationBarsPadding().clip(MaterialTheme.shapes.extraSmall),
+                    factory = { ctx ->
+                        val host = FrameLayout(ctx)
+                        WebView(ctx).apply {
+                            if (session != null) WebViewCompat.setProfile(this, session.profileName)
+                            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                            if (session == null) {
+                                setDefaultSettings()
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            } else {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                session.cookies.setAcceptThirdPartyCookies(this, false)
+                            }
+                            settings.setSupportMultipleWindows(false)
+                            headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.let {
+                                settings.userAgentString = it.value
+                            }
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView, newProgress: Int) {
+                                    if (webView !== view) return
+                                    progress = newProgress / 100f
+                                }
 
-                        override fun onReceivedTitle(view: WebView, t: String?) {
-                            if (!t.isNullOrBlank() && !t.startsWith("http")) pageTitle = t
-                        }
-                    }
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                            if (session != null) return !session.allowsNavigation(request.url.toString())
-                            val scheme = request.url.scheme?.lowercase()
-                            if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data") return false
-                            // intent://, market:// and similar links are handed to the system.
-                            runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
-                            return true
-                        }
+                                override fun onReceivedTitle(view: WebView, t: String?) {
+                                    if (webView !== view) return
+                                    if (!t.isNullOrBlank() && !t.startsWith("http")) pageTitle = t
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                    if (session != null) return !session.allowsNavigation(request.url.toString())
+                                    val scheme = request.url.scheme?.lowercase()
+                                    if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data") return false
+                                    // intent://, market:// and similar links are handed to the system.
+                                    runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
+                                    return true
+                                }
 
-                        override fun onPageStarted(view: WebView, pageUrl: String?, favicon: Bitmap?) {
-                            loading = true
-                            pageUrl?.let { currentUrl = it }
-                            canGoBack = view.canGoBack()
-                        }
+                                override fun onPageStarted(view: WebView, pageUrl: String?, favicon: Bitmap?) {
+                                    if (webView !== view) return
+                                    loading = true
+                                    pageUrl?.let { currentUrl = it }
+                                    canGoBack = view.canGoBack()
+                                }
 
-                        override fun onPageFinished(view: WebView, pageUrl: String?) {
-                            loading = false
-                            pageUrl?.let { currentUrl = it }
-                            canGoBack = view.canGoBack()
-                            (session?.cookies ?: CookieManager.getInstance()).flush()
-                        }
+                                override fun onPageFinished(view: WebView, pageUrl: String?) {
+                                    if (webView !== view) return
+                                    loading = false
+                                    pageUrl?.let { currentUrl = it }
+                                    canGoBack = view.canGoBack()
+                                    (session?.cookies ?: CookieManager.getInstance()).flush()
+                                }
 
-                        override fun doUpdateVisitedHistory(view: WebView, pageUrl: String?, isReload: Boolean) {
-                            canGoBack = view.canGoBack()
+                                override fun doUpdateVisitedHistory(view: WebView, pageUrl: String?, isReload: Boolean) {
+                                    if (webView === view) canGoBack = view.canGoBack()
+                                }
+
+                                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                                    if (webView === view) {
+                                        webView = null
+                                        canGoBack = false
+                                        loading = false
+                                        rendererGone = true
+                                    }
+                                    // The FrameLayout, not Compose's AndroidView holder, owns this child.
+                                    if (view.parent === host) {
+                                        host.removeView(view)
+                                        runCatching { view.destroy() }
+                                    }
+                                    return true
+                                }
+                            }
+                            val extra = headers.filterKeys { !it.equals("user-agent", ignoreCase = true) }
+                            webView = this
+                            host.addView(this)
+                            loadUrl(url, extra)
                         }
-                    }
-                    val extra = headers.filterKeys { !it.equals("user-agent", ignoreCase = true) }
-                    loadUrl(url, extra)
-                    webView = this
-                }
-            },
-            onRelease = { view ->
-                view.stopLoading()
-                view.destroy()
-            },
-        )
+                        host
+                    },
+                    onRelease = { host ->
+                        val view = host.getChildAt(0) as? WebView
+                        if (view != null) {
+                            if (webView === view) webView = null
+                            host.removeView(view)
+                            runCatching { view.stopLoading() }
+                            runCatching { view.destroy() }
+                        }
+                    },
+                )
+            }
+            if (rendererGone) {
+                Text(
+                    "Веб-страница перестала отвечать. Нажмите «Обновить».",
+                    modifier = Modifier.align(Alignment.Center),
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+            }
+        }
     }
 }

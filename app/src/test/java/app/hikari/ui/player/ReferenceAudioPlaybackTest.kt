@@ -3,6 +3,7 @@
 package app.hikari.ui.player
 
 import android.os.Looper
+import androidx.compose.runtime.MutableState
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -50,57 +51,40 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** First open the original video (when there is an active selection), then run Hikari's real mixed playback. */
+/** Test the real Activity workflow; a fake video renderer and a deterministic input replace hardware PCM output. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], application = TestApp::class)
 class ReferenceAudioPlaybackTest {
-    @Test fun priorSelectedSidecarIsTheReferenceEvenWhenTwoHaveSameLabel() = checkReference(Reference.SELECTED_SIDECAR)
-    @Test fun soleDeclaredSidecarRescuesVideoOnlyReference() = checkReference(Reference.SOLE_SIDECAR)
-    @Test fun ordinaryHlsProbesNativeAlternateWithoutApplyingAnUnprovedOffset() = checkReference(Reference.HLS)
+    @Test fun audioOnlyDonorDoesNotStartAlternativeSyncOrChangePlayback() = checkReference(400)
+    @Test fun anAudioOnlyDonorIsNotMatchedAgainstAnotherPicturesTimeline() = checkReference(-400, samePicture = false)
 
-    private enum class Reference { SELECTED_SIDECAR, SOLE_SIDECAR, HLS }
-
-    private fun checkReference(kind: Reference) {
+    private fun checkReference(lagMs: Int, samePicture: Boolean = true) {
         val audio = score()
         val files = readFixtures()
         files["/match.wav"] = wav(audio)
         files["/wrong.wav"] = wav(score(117))
-        files["/donor.wav"] = wav(audio, LAG_MS)
-        if (kind == Reference.HLS) {
-            files["/master.m3u8"] = """
-                #EXTM3U
-                #EXT-X-VERSION:7
-                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="Reference",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ru",URI="audio.m3u8"
-                #EXT-X-STREAM-INF:BANDWIDTH=400000,CODECS="avc1.64000a,ipcm",RESOLUTION=16x16,AUDIO="sound"
-                video.m3u8
-            """.trimIndent().plus("\n").encodeToByteArray()
-            fillPcmFragments(files.getValue("/audio.m4s"), audio)
-        }
+        files["/donor.wav"] = wav(audio, lagMs)
+        files["/other.mp4"] = files.getValue("/video.mp4")
         val trace = ConcurrentLinkedQueue<Pair<String, String?>>()
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    val path = request.url.encodedPath
-                    val range = request.headers["Range"]
-                    val bytes = files[path] ?: return MockResponse.Builder().code(404).build()
-                    return response(bytes, range)
+                    val bytes = files[request.url.encodedPath] ?: return MockResponse.Builder().code(404).build()
+                    return response(bytes, request.headers["Range"])
                 }
             }
             server.start()
-            // Map the fixture-only hostname to the loopback test server. No outside network,
-            // and Hikari's own source client, timeout, and byte-range checks still run.
             val address = InetAddress.getLoopbackAddress()
             val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).dns(Dns { host ->
                 check(host == "fixture.invalid")
                 listOf(address)
             }).addInterceptor { chain ->
-                // The probe derives a new client with its four-second deadline; ordinary
-                // playback is unbounded, so its HLS warmup doesn't satisfy this assertion.
+                // The bounded sync probe derives a new client with a 4 s deadline.
+                // Regular player prepares (including the apply/handoff) do not count.
                 val request = chain.request()
                 if (chain.call().timeout().timeoutNanos() == TimeUnit.SECONDS.toNanos(4)) {
                     trace.add(request.url.encodedPath to request.header("Range"))
@@ -109,23 +93,18 @@ class ReferenceAudioPlaybackTest {
             }.build()
             fun url(path: String) = server.url(path).newBuilder().host("fixture.invalid").build().toString()
             val refUrl = url("/match.wav")
-            val picture = Video(videoUrl = url(if (kind == Reference.HLS) "/master.m3u8" else "/video.mp4"),
-                videoTitle = "Fixture picture", audioTracks = when (kind) {
-                    Reference.SELECTED_SIDECAR -> listOf(Track(url("/wrong.wav"), "ru"), Track(refUrl, "ru"))
-                    Reference.SOLE_SIDECAR -> listOf(Track(refUrl, "ru"))
-                    Reference.HLS -> emptyList()
-                })
+            val picture = Video(videoUrl = url("/video.mp4"), videoTitle = "Fixture picture",
+                audioTracks = listOf(Track(url("/wrong.wav"), "ru"), Track(refUrl, "ru")))
+            val targetPicture = if (samePicture) picture else picture.copy(videoUrl = url("/other.mp4"))
             val donor = Video(url("/donor.wav"), "Fixture donor")
-            val pictureMime = if (kind == Reference.HLS) MimeTypes.APPLICATION_M3U8 else MimeTypes.VIDEO_MP4
-            val v = IncluderStream(IncluderChoice(1, "Picture", "", "", "", "", 0, picture, original = true),
-                picture, emptyMap(), pictureMime, client)
+            val v = IncluderStream(IncluderChoice(1, "Picture", "", "", "", "", 0, targetPicture, original = true),
+                targetPicture, emptyMap(), MimeTypes.VIDEO_MP4, client)
             val a = IncluderStream(IncluderChoice(2, "Donor", "", "", "", "", 0, donor),
                 donor, emptyMap(), MimeTypes.AUDIO_WAV, client)
             val original = Playback(1, 7L, picture, emptyMap(), START_MS, 0, 0,
-                mimeType = pictureMime, restrictedClient = client, resumePlaying = false,
-                selectAudioUrl = refUrl.takeIf { kind == Reference.SELECTED_SIDECAR })
+                mimeType = MimeTypes.VIDEO_MP4, restrictedClient = client, resumePlaying = false, selectAudioUrl = refUrl)
             val mixed = original.copy(token = 2, mix = IncluderMix(a, v, remember = false))
-            assertFalse(mixed.canMeasureFrames(null)) // Audio-only donor: only reference PCM can establish a match.
+            assertFalse(mixed.canMeasureFrames(null))
 
             val activity = Robolectric.buildActivity(PlayerActivity::class.java).get()
             val container = AppContainer(activity.application)
@@ -140,45 +119,32 @@ class ReferenceAudioPlaybackTest {
             val prepare = activity.javaClass.getDeclaredMethod("prepare", Playback::class.java,
                 Boolean::class.javaPrimitiveType, ShortsClip::class.java).apply { isAccessible = true }
             try {
-                // Supply the player/model without starting unrelated app/catalogue UI. The
-                // real prepare, onReady, sync decoding, matcher and offset operations run.
-                activity.field("player").set(activity, player)
+                @Suppress("UNCHECKED_CAST")
+                val playerState = activity.field("mainPlayer\$delegate").get(activity) as MutableState<ExoPlayer?>
+                playerState.value = player
                 activity.field("renderers").set(activity, HikariRenderersFactory(activity))
                 player.addListener(listener)
-                if (kind != Reference.SOLE_SIDECAR) {
-                    state.value = PlayerState(playback = original)
-                    prepare.invoke(activity, original, false, null)
-                    waitFor("ordinary reference playback", player) {
-                        if (player.playbackState != Player.STATE_READY) false else {
-                            val selected = player.currentTracks.selectedAudioFormat()
-                            if (kind == Reference.HLS) selected != null
-                            else selected?.externalAudio?.url == refUrl
-                        }
-                    }
+                state.value = PlayerState(playback = original)
+                prepare.invoke(activity, original, false, null)
+                waitFor("ordinary reference playback", player) {
+                    player.playbackState == Player.STATE_READY && player.currentTracks.selectedAudioFormat()?.externalAudio?.url == refUrl
                 }
                 trace.clear()
                 state.value = PlayerState(playback = mixed)
                 prepare.invoke(activity, mixed, false, null)
-                waitFor("automatic reference match", player) {
-                    (actions.appliedAudioOffsetMs != 0L && player.playbackState == Player.STATE_READY) ||
-                        (!actions.syncing && actions.syncStatus.contains("Сдвиг не изменён"))
+                waitFor("playback without background sync", player) {
+                    player.playbackState == Player.STATE_READY && !actions.syncing
                 }
-                // This master may not deliver enough probe PCM by its deadline (the old
-                // and stock HLS factories both time out on it). A real offset must still
-                // be right, and an inconclusive capture must not move playback at all.
-                if (kind == Reference.HLS && actions.appliedAudioOffsetMs == 0L) {
-                    assertTrue(actions.syncStatus, actions.syncStatus.contains("Сдвиг не изменён"))
-                } else {
-                    assertTrue("${kind.name}: ${actions.syncStatus}; requests=$trace",
-                        abs(actions.appliedAudioOffsetMs - LAG_MS) <= 25L)
-                }
-                val refPath = if (kind == Reference.HLS) "/audio.m4s" else "/match.wav"
-                assertTrue("The probe must actually read reference audio: $trace",
-                    trace.any { it.first == refPath && it.second != null })
-                assertTrue("The reference must not choose the other same-label sidecar: $trace",
-                    trace.none { it.first == "/wrong.wav" })
+                assertEquals("", actions.syncStatus)
+                actions.quickSynchronize()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertFalse(actions.syncing)
+                assertTrue(actions.syncStatus, actions.syncStatus.contains("Сдвиг не изменён"))
+                assertEquals(0L, actions.appliedAudioOffsetMs)
+                assertTrue("An audio-only donor must not open auxiliary media reads: $trace", trace.isEmpty())
                 assertEquals(START_MS, player.currentPosition)
                 assertFalse(player.playWhenReady)
+                assertEquals(mixed, state.value.playback)
             } finally {
                 player.removeListener(listener)
                 activity.javaClass.getDeclaredMethod("clearIncluder", Boolean::class.javaPrimitiveType)
@@ -211,27 +177,9 @@ class ReferenceAudioPlaybackTest {
             }.toMutableMap()
         }
 
-    // The test resource contains only generated grey video and actual fMP4 PCM container
-    // framing with a silence payload. Fill mdat without changing sample counts or byte ranges.
-    private fun fillPcmFragments(fmp4: ByteArray, score: ShortArray) {
-        val header = ByteBuffer.wrap(fmp4).order(ByteOrder.BIG_ENDIAN)
-        val pcm = ByteBuffer.wrap(fmp4).order(ByteOrder.LITTLE_ENDIAN)
-        var at = 0
-        var sample = 0
-        while (at < fmp4.size) {
-            val length = header.getInt(at)
-            require(length in 8..fmp4.size - at)
-            if (header.getInt(at + 4) == 0x6d646174) {
-                for (p in at + 8 until at + length step 2) pcm.putShort(p, score[sample++])
-            }
-            at += length
-        }
-        assertEquals(score.size, sample)
-    }
-
     private fun score(seed: Int = 37) = ShortArray(150 * RATE).also { pcm ->
         val rng = Random(seed)
-        for ((start, stop) in listOf(23 to 45, 104 to 126)) {
+        for ((start, stop) in listOf(4 to 23, 104 to 126)) {
             var pos = start * RATE
             while (pos < stop * RATE) {
                 val n = minOf(rng.nextInt(1_200, 3_900), stop * RATE - pos)
@@ -285,7 +233,6 @@ class ReferenceAudioPlaybackTest {
 
     private companion object {
         const val RATE = 16_000
-        const val START_MS = 30_000L
-        const val LAG_MS = 400
+        const val START_MS = 18_000L
     }
 }

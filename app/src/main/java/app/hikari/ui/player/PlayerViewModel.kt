@@ -1121,7 +1121,12 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
             providers.filter { it.id in pending }.sortedByDescending { it.id in known }.forEach { src ->
                 launch {
                     val options = gate.withPermit {
-                        includerAttempt(46_000) { withHardTimeout(45_000) { search.find(src) } }
+                        if (app.hikari.BuildConfig.DEBUG) Diag.i(TAG, "Source scan started: sourceId=" + src.id + " playbackId=" + s.playback?.token)
+                        try {
+                            includerAttempt(46_000) { withHardTimeout(45_000) { search.find(src) } }
+                        } finally {
+                            if (app.hikari.BuildConfig.DEBUG) Diag.i(TAG, "Source scan ended: sourceId=" + src.id + " playbackId=" + s.playback?.token)
+                        }
                     }
                     // Publish independently, on Main, never from a timed-out extension or an earlier episode.
                     ensureActive()
@@ -1175,6 +1180,7 @@ class PlayerViewModel(private val c: AppContainer) : ViewModel() {
         pb.mix?.picture?.takeIf { it.choice == choice }?.let { return it }
         if (choice.original) return IncluderStream(choice, pb.video, pb.headers, pb.mimeType, pb.restrictedClient)
         val src = c.sources.get(choice.sourceId) ?: throw SourceMissingException(choice.sourceId)
+        if (app.hikari.BuildConfig.DEBUG) Diag.i(TAG, "Selected source resolve: sourceId=" + src.id + " playbackId=" + pb.token)
         val resolved = when (val result = resolve(src, choice.video.copyForResolution(), choice.host)) {
             is ResolvedVideo.Ready -> result.video
             is ResolvedVideo.Failed -> throw MixFailure(result.problem.message)

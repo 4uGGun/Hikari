@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -24,7 +25,10 @@ import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
 /** `networkFetch` for Sora modules: opens the page in an invisible WebView and records every request it makes. */
-class WebViewSniffer(private val context: Context) : SoraBrowser {
+class WebViewSniffer(
+    private val context: Context,
+    private val createView: (Context) -> WebView = { WebView(it) },
+) : SoraBrowser {
     private val main = Handler(Looper.getMainLooper())
     private val active = AtomicInteger()
 
@@ -66,12 +70,19 @@ class WebViewSniffer(private val context: Context) : SoraBrowser {
             done(failure(url, "Слишком много одновременных networkFetch"))
             return
         }
-        main.post {
-            runCatching { Session(url, options) { result -> active.decrementAndGet(); done(result) }.start() }.onFailure {
+        val posted = main.post {
+            val session = Session(url, options) { result ->
                 active.decrementAndGet()
-                Diag.w("Sora", "networkFetch: WebView недоступен", it)
-                done(failure(url, "WebView недоступен: ${it.message}"))
+                done(result)
             }
+            runCatching { session.start() }.onFailure {
+                Diag.w("Sora", "networkFetch: WebView недоступен", it)
+                session.fail("WebView недоступен")
+            }
+        }
+        if (!posted) {
+            active.decrementAndGet()
+            done(failure(url, "WebView недоступен"))
         }
     }
 
@@ -83,17 +94,22 @@ class WebViewSniffer(private val context: Context) : SoraBrowser {
     }.toString()
 
     private inner class Session(val url: String, val options: Options, val done: (String) -> Unit) {
+        // A separate Handler lets cleanup remove only this session's scheduled work.
+        private val callbacks = Handler(Looper.getMainLooper())
         private val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
         private val clicked = mutableListOf<String>()
         private val waitResults = linkedMapOf<String, Boolean>()
         private var webView: WebView? = null
-        private var finished = false
+        // "Finishing" ends page interaction but can still be waiting for HTML.
+        // "Completed" is the owner's exactly-once handoff; the main looper owns it.
+        @Volatile private var finishing = false
+        private var completed = false
         private var interacted = false
         @Volatile private var cutoffUrl: String? = null
 
         @SuppressLint("SetJavaScriptEnabled")
         fun start() {
-            val wv = WebView(context)
+            val wv = createView(context)
             webView = wv
             wv.settings.apply {
                 javaScriptEnabled = true
@@ -105,30 +121,38 @@ class WebViewSniffer(private val context: Context) : SoraBrowser {
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
             wv.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    val u = request.url.toString()
-                    if (requests.size < MAX_REQUESTS) requests += u
-                    val cut = options.cutoff
-                    if (cut != null && cutoffUrl == null && u.contains(cut)) {
-                        cutoffUrl = u
-                        main.post { finish() }
+                    synchronized(requests) {
+                        if (finishing) return null
+                        val u = request.url.toString()
+                        if (requests.size < MAX_REQUESTS) requests += u
+                        val cut = options.cutoff
+                        if (cut != null && cutoffUrl == null && u.contains(cut)) {
+                            cutoffUrl = u
+                            callbacks.post { finish() }
+                        }
                     }
                     return null
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    if (!interacted && !finished) {
+                    if (!interacted && !finishing && webView === view) {
                         interacted = true
                         mute()
                         waitFor(0, System.currentTimeMillis() + options.maxWaitMs) { click(0) }
                     }
                 }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (webView === view) fail("Обработчик страницы недоступен", rendererGone = true)
+                    return true
+                }
             }
-            main.postDelayed({ finish() }, options.timeoutMs)
-            main.postDelayed(object : Runnable {
+            callbacks.postDelayed({ finish() }, options.timeoutMs)
+            callbacks.postDelayed(object : Runnable {
                 override fun run() {
-                    if (finished) return
+                    if (finishing) return
                     mute()
-                    main.postDelayed(this, 1_000)
+                    if (!finishing) callbacks.postDelayed(this, 1_000)
                 }
             }, 1_000)
             val headers = options.headers.filterKeys { !it.equals("User-Agent", true) }
@@ -142,64 +166,79 @@ class WebViewSniffer(private val context: Context) : SoraBrowser {
         }
 
         private fun mute() {
-            webView?.evaluateJavascript(
-                "document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;m.volume=0;})",
-                null,
-            )
+            val wv = webView ?: return
+            if (finishing) return
+            runCatching {
+                wv.evaluateJavascript(
+                    "document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;m.volume=0;})",
+                    null,
+                )
+            }.onFailure { fail("Не удалось обработать WebView") }
         }
 
         private fun quote(s: String) = JsonPrimitive(s).toString()
 
         private fun waitFor(index: Int, deadline: Long, then: () -> Unit) {
             val wv = webView ?: return
-            if (finished) return
+            if (finishing) return
             val selectors = options.waitForSelectors
             if (index >= selectors.size) return then()
             val sel = selectors[index]
-            wv.evaluateJavascript("!!document.querySelector(${quote(sel)})") { r ->
-                when {
-                    r == "true" -> {
-                        waitResults[sel] = true
-                        waitFor(index + 1, deadline, then)
+            runCatching {
+                wv.evaluateJavascript("!!document.querySelector(${quote(sel)})") { r ->
+                    if (finishing || webView !== wv) return@evaluateJavascript
+                    when {
+                        r == "true" -> {
+                            waitResults[sel] = true
+                            waitFor(index + 1, deadline, then)
+                        }
+                        System.currentTimeMillis() >= deadline -> {
+                            waitResults[sel] = false
+                            waitFor(index + 1, deadline, then)
+                        }
+                        else -> callbacks.postDelayed({ waitFor(index, deadline, then) }, 300)
                     }
-                    System.currentTimeMillis() >= deadline -> {
-                        waitResults[sel] = false
-                        waitFor(index + 1, deadline, then)
-                    }
-                    else -> main.postDelayed({ waitFor(index, deadline, then) }, 300)
                 }
-            }
+            }.onFailure { fail("Не удалось обработать WebView") }
         }
 
         private fun click(index: Int) {
             val wv = webView ?: return
-            if (finished || index >= options.clickSelectors.size) return
+            if (finishing || index >= options.clickSelectors.size) return
             val sel = options.clickSelectors[index]
-            wv.evaluateJavascript("(function(){var e=document.querySelector(${quote(sel)});if(!e)return false;e.click();return true})()") { r ->
-                if (r == "true") clicked += sel
-                main.postDelayed({ click(index + 1) }, 250)
-            }
+            runCatching {
+                wv.evaluateJavascript("(function(){var e=document.querySelector(${quote(sel)});if(!e)return false;e.click();return true})()") { r ->
+                    if (finishing || webView !== wv) return@evaluateJavascript
+                    if (r == "true") clicked += sel
+                    callbacks.postDelayed({ click(index + 1) }, 250)
+                }
+            }.onFailure { fail("Не удалось обработать WebView") }
         }
 
         private fun finish() {
-            if (finished) return
-            finished = true
-            val wv = webView
-            if (wv == null) {
-                done(failure(url, "WebView недоступен"))
-                return
-            }
-            if (options.returnHtml) {
+            if (finishing) return
+            finishing = true
+            // Serialize with the interception callback before clearing its queued work.
+            synchronized(requests) { callbacks.removeCallbacksAndMessages(null) }
+            val wv = webView ?: return fail("WebView недоступен")
+            if (!options.returnHtml) return complete(wv, null)
+            callbacks.postDelayed({ complete(wv, null) }, HTML_GRACE_MS)
+            runCatching {
                 wv.evaluateJavascript("document.documentElement.outerHTML") { raw ->
-                    val html = runCatching { Json.parseToJsonElement(raw).jsonPrimitive.contentOrNull }.getOrNull()
+                    if (completed || webView !== wv) return@evaluateJavascript
+                    val html = raw?.let { runCatching { Json.parseToJsonElement(it).jsonPrimitive.contentOrNull }.getOrNull() }
                     complete(wv, html)
                 }
-            } else {
-                complete(wv, null)
-            }
+            }.onFailure { fail("Не удалось получить HTML") }
         }
 
         private fun complete(wv: WebView, html: String?) {
+            if (completed || webView !== wv) return
+            val result = runCatching { buildResult(wv, html) }.getOrElse { failure(url, "Не удалось получить результат WebView") }
+            publish(result)
+        }
+
+        private fun buildResult(wv: WebView, html: String?): String {
             val finalUrl = wv.url ?: url
             val cookies = if (options.returnCookies) {
                 CookieManager.getInstance().getCookie(finalUrl)?.split(';')?.mapNotNull { part ->
@@ -210,7 +249,7 @@ class WebViewSniffer(private val context: Context) : SoraBrowser {
                 null
             }
             val list = synchronized(requests) { requests.distinct() }
-            val result = buildJsonObject {
+            return buildJsonObject {
                 put("originalUrl", if (options.htmlContent != null) "data:text/html;charset=utf-8,<html_content>" else finalUrl)
                 put("requests", JsonArray(list.map { JsonPrimitive(it) }))
                 if (html != null) put("html", html)
@@ -223,17 +262,30 @@ class WebViewSniffer(private val context: Context) : SoraBrowser {
                 put("elementsClicked", JsonArray(clicked.map { JsonPrimitive(it) }))
                 put("waitResults", JsonObject(waitResults.mapValues { JsonPrimitive(it.value) }))
             }.toString()
+        }
+
+        fun fail(reason: String, rendererGone: Boolean = false) = publish(failure(url, reason), rendererGone)
+
+        private fun publish(result: String, rendererGone: Boolean = false) {
+            if (completed) return
+            completed = true
+            finishing = true
+            synchronized(requests) { callbacks.removeCallbacksAndMessages(null) }
+            val wv = webView
             webView = null
-            runCatching {
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                wv.destroy()
+            if (wv != null) {
+                // A dead renderer's WebView can only be destroyed, not stopped/navigated.
+                if (!rendererGone) runCatching { wv.stopLoading() }
+                runCatching { wv.destroy() }
             }
-            done(result)
+            runCatching { done(result) }.onFailure {
+                Diag.w("Sora", "networkFetch: результат больше не принимается")
+            }
         }
     }
 
     companion object {
+        private const val HTML_GRACE_MS = 1_000L
         private const val MAX_ACTIVE = 3
         private const val MAX_REQUESTS = 2_000
     }

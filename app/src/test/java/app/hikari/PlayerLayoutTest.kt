@@ -202,6 +202,23 @@ class PlayerLayoutTest {
     }
 
     @Test
+    fun retiringTheUpscalerKeepsTheRestOfTheSavedLayout() {
+        val saved = "v=4;top=speed,upscaler,quality,more;center=play;seekStart=upscaler;" +
+            "bottomEnd=episodes;icons=upscaler,quality;off=upscaler,lock"
+        val layout = PlayerLayout.decode(saved)
+
+        assertEquals(listOf(PlayerControl.Speed, PlayerControl.Quality, PlayerControl.More), layout.items(PlayerZone.Top))
+        assertEquals(listOf(PlayerControl.PlayPause), layout.items(PlayerZone.Center))
+        assertTrue(layout.items(PlayerZone.SeekStart).isEmpty())
+        assertEquals(listOf(PlayerControl.Episodes), layout.items(PlayerZone.BottomEnd))
+        assertTrue(layout.isIconOnly(PlayerControl.Quality))
+        assertEquals(listOf(PlayerControl.Lock), layout.removed)
+        assertNull(PlayerControl.of("upscaler"))
+        assertFalse("upscaler" in layout.encode())
+        assertEquals(layout.items(PlayerZone.Top), PlayerLayout.decode(layout.encode()).items(PlayerZone.Top))
+    }
+
+    @Test
     fun oldLayoutsGetTheDubButtonNextToQuality() {
         // Saved before «Озвучка»: it comes right after «Видео и качество».
         val onScreen = PlayerLayout.decode("v=2;top=speed,quality,audio,more;center=play;bottomStart=;bottomEnd=;icons=quality")

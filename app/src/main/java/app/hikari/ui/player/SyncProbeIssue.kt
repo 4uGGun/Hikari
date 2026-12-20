@@ -9,22 +9,53 @@ import androidx.media3.common.Tracks
 import app.hikari.player.externalAudio
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 
 /** Safe to surface in the journal: never carry URLs, artist/track labels, headers or raw decoder errors. */
 internal enum class SyncProbeIssue(val label: String) {
     SOURCE("источник недоступен для проверки"),
     NO_TRACK("нет доступной дорожки"),
+    VIDEO_RENDITION("Не удалось получить кадры выбранного качества"),
     TRACK_CHANGED("не удалось подтвердить выбранную дорожку"),
     NOT_SEEKABLE("не подтверждено время фрагмента"),
     SEEK_RANGE("сервер не вернул запрошенный диапазон"),
     SHORT("прочитан слишком короткий фрагмент"),
     TIMEOUT("не хватило времени на чтение"),
     BUDGET("достигнут лимит чтения"),
+    HEVC_UNSUPPORTED("Быстрый режим не может прочитать этот HEVC. Попробуйте видео H.264"),
     DECODE("не удалось декодировать фрагмент"),
 }
 
 /** Also usable as the IOException required by an OkHttp interceptor. No raw exception as a cause. */
-internal class SyncProbeFailure(val issue: SyncProbeIssue) : IOException(issue.name)
+internal class SyncProbeFailure(
+    val issue: SyncProbeIssue,
+    /** Set only after the isolated reader saw an early transport timeout with no output. */
+    val earlyEmptyTransportTimeout: Boolean = false,
+) : IOException(issue.name)
+
+internal enum class SyncProbeTimeoutKind { SOCKET, INTERRUPTED_IO, CAPTURE_DEADLINE }
+
+internal fun Throwable.syncProbeTimeoutKind(): SyncProbeTimeoutKind? {
+    var next: Throwable? = this
+    repeat(12) {
+        val cause = next ?: return null
+        when (cause) {
+            is SyncProbeFailure -> return SyncProbeTimeoutKind.CAPTURE_DEADLINE.takeIf {
+                cause.issue == SyncProbeIssue.TIMEOUT && !cause.earlyEmptyTransportTimeout
+            }
+            is SocketTimeoutException -> return SyncProbeTimeoutKind.SOCKET
+            is InterruptedIOException -> return SyncProbeTimeoutKind.INTERRUPTED_IO
+        }
+        next = cause.cause
+    }
+    return null
+}
+
+/** A local frame deadline is not a request for a second read. Nor is an already productive read. */
+internal fun SyncProbeTimeoutKind?.isEarlyEmptyTransportTimeout(
+    mode: ShadowFrameMode?, oneTap: Boolean, elapsedMs: Long, remainingMs: Long, decodedAny: Boolean,
+): Boolean = (this == SyncProbeTimeoutKind.SOCKET || this == SyncProbeTimeoutKind.INTERRUPTED_IO) &&
+    mode == ShadowFrameMode.SPARSE && oneTap && !decodedAny && elapsedMs in 0L until 8_000L && remainingMs > 0L
 
 /** Media3 wraps transport errors; inspect only known types, not messages containing source details. */
 internal fun Throwable.probeIssue(fallback: SyncProbeIssue): SyncProbeIssue {

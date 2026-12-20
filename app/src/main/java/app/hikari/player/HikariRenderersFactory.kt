@@ -13,14 +13,35 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 
+/** Order for a newly prepared, exact selected stream. Format/DRM capabilities still decide eligibility. */
+internal enum class HikariDecoderPreference { FFMPEG_FIRST, PLATFORM_FIRST, PLATFORM_ONLY }
+
+internal fun <T> MutableList<T>.addHikariFfmpegRenderer(
+    firstOfType: Int, preference: HikariDecoderPreference, available: Boolean,
+    isAlreadyPresent: (T) -> Boolean, create: () -> T,
+) {
+    if (!available || preference == HikariDecoderPreference.PLATFORM_ONLY || any(isAlreadyPresent)) return
+    if (preference == HikariDecoderPreference.FFMPEG_FIRST) add(firstOfType, create()) else add(create())
+}
+
 /**
- * The phone's own decoders first; FFmpeg (NextLib) for what they cannot play — the sound of BD rips (AC3, E-AC3, DTS,
- * TrueHD) and 10-bit H.264 video, which phones do not decode: it is decoded in software, as VLC does. Subtitles are
- * rendered as before.
+ * Prefer the bundled FFmpeg renderers for clear audio and video they advertise as supported.
+ * Keep platform renderers for unsupported formats and protected playback. This controls only
+ * viewing; detached thumbnail and synchronization readers have independent bounded strategies.
  */
-class HikariRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+class HikariRenderersFactory internal constructor(
+    context: Context, private val playbackPcmTape: PlaybackPcmTape? = null,
+    internal val videoPreference: HikariDecoderPreference = HikariDecoderPreference.FFMPEG_FIRST,
+    internal val audioPreference: HikariDecoderPreference = HikariDecoderPreference.FFMPEG_FIRST,
+) : DefaultRenderersFactory(context) {
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? {
+        val delegate = super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams) ?: return null
+        return playbackPcmTape?.let { PlaybackPcmSink(delegate, it) } ?: delegate
+    }
+
     /**
      * Video types the phone's decoders are not offered any more: one of them took this video and failed (a phone may
      * claim 10-bit H.264 and fail on it), so FFmpeg plays it. Cleared for the next video.
@@ -32,7 +53,11 @@ class HikariRenderersFactory(context: Context) : DefaultRenderersFactory(context
         setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
         setEnableDecoderFallback(true)
         setMediaCodecSelector { mimeType, secure, tunneling ->
-            if (mimeType in softwareVideo) emptyList() else MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
+            // Legacy explicit same-stream retry. Never suppress the platform for secure/tunneled
+            // decoders, a platform-only recovery, or when there is no real FFmpeg decoder.
+            if (videoPreference != HikariDecoderPreference.PLATFORM_ONLY && !secure && !tunneling &&
+                mimeType in softwareVideo && FfmpegLibrary.supportsFormat(mimeType)
+            ) emptyList() else MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
         }
     }
 
@@ -46,13 +71,19 @@ class HikariRenderersFactory(context: Context) : DefaultRenderersFactory(context
         allowedVideoJoiningTimeMs: Long,
         out: ArrayList<Renderer>,
     ) {
+        val start = out.size
+        val mode = if (videoPreference == HikariDecoderPreference.PLATFORM_ONLY) EXTENSION_RENDERER_MODE_OFF
+            else extensionRendererMode
         super.buildVideoRenderers(
-            context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener,
+            context, mode, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener,
             allowedVideoJoiningTimeMs, out,
         )
-        if (extensionRendererMode == EXTENSION_RENDERER_MODE_OFF) return
-        // After the phone's decoders: a format they handle stays with them, what they cannot goes to FFmpeg.
-        out += FfmpegVideoRenderer(allowedVideoJoiningTimeMs, eventHandler, eventListener, MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+        out.addHikariFfmpegRenderer(start, videoPreference,
+            available = mode != EXTENSION_RENDERER_MODE_OFF && FfmpegLibrary.isAvailable(),
+            isAlreadyPresent = { it is FfmpegVideoRenderer },
+        ) {
+            FfmpegVideoRenderer(allowedVideoJoiningTimeMs, eventHandler, eventListener, MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+        }
     }
 
     override fun buildAudioRenderers(
@@ -65,10 +96,17 @@ class HikariRenderersFactory(context: Context) : DefaultRenderersFactory(context
         eventListener: AudioRendererEventListener,
         out: ArrayList<Renderer>,
     ) {
+        val start = out.size
+        val mode = if (audioPreference == HikariDecoderPreference.PLATFORM_ONLY) EXTENSION_RENDERER_MODE_OFF
+            else extensionRendererMode
         super.buildAudioRenderers(
-            context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out,
+            context, mode, mediaCodecSelector, enableDecoderFallback, audioSink, eventHandler, eventListener, out,
         )
-        if (extensionRendererMode == EXTENSION_RENDERER_MODE_OFF) return
-        out += FfmpegAudioRenderer(eventHandler, eventListener, audioSink)
+        out.addHikariFfmpegRenderer(start, audioPreference,
+            available = mode != EXTENSION_RENDERER_MODE_OFF && FfmpegLibrary.isAvailable(),
+            isAlreadyPresent = { it is FfmpegAudioRenderer },
+        ) {
+            FfmpegAudioRenderer(eventHandler, eventListener, audioSink)
+        }
     }
 }

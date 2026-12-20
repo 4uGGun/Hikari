@@ -4,9 +4,10 @@
 
 package app.hikari.ui.player
 
+import app.hikari.BuildConfig
+
 import app.hikari.player.QualityPick
 import app.hikari.data.SettingsRepository
-import android.app.ActivityManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -49,6 +50,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.Timeline
 import app.hikari.torrent.TorrServerClient
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultDataSource
@@ -60,7 +62,10 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
+import app.hikari.player.HikariDecoderPreference
 import app.hikari.player.HikariRenderersFactory
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.common.Format
 import app.hikari.util.Diag
@@ -80,8 +85,10 @@ import app.hikari.player.ShortsEpisode
 import app.hikari.player.ShortsFeed
 import app.hikari.container
 import app.hikari.data.ThemeMode
+import app.hikari.ui.player.subtitle.HikariSubtitleParserFactory
 import app.hikari.ui.theme.HikariTheme
 import app.hikari.ui.webview.WebViewActivity
+import hikari.syncnet.bg.ShadowStop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -89,9 +96,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import app.hikari.ui.shorts.captionAudio
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -99,25 +105,28 @@ class PlayerActivity : ComponentActivity() {
     private val vm: PlayerViewModel by viewModels {
         viewModelFactory { initializer { PlayerViewModel(applicationContext.container) } }
     }
-    private lateinit var player: ExoPlayer
+    private var mainPlayer by mutableStateOf<ExoPlayer?>(null)
+    private var player: ExoPlayer
+        get() = checkNotNull(mainPlayer)
+        set(value) { mainPlayer = value }
+
+    /** Rebuilds this exact prepared picture/mix with no source or rendition discovery. */
+    private class PictureBinding(val token: Int, val build: () -> MediaSource)
+    private var pictureBinding: PictureBinding? = null
+    private var retiredVideoPlayer: ExoPlayer? = null
+    private var resumePlaybackWhenBound = false
     private var inPip by mutableStateOf(false)
     private var preparedToken = -1
     private var current: Playback? = null
     private var separate by mutableStateOf<IncluderAudio?>(null)
     private var nativeReference: NativeSyncReference? = null
-    private var alignment: Job? = null
-    private var recheckAfterSeek: Job? = null
     private var transport: Job? = null
     private var appliedOffsetMs by mutableStateOf(0L)
-    private var manualSync by mutableStateOf(false)
-    private var syncEditable by mutableStateOf(false)
-    private var syncGeneration by mutableStateOf(0)
+    private var syncGeneration = 0
     private var activeSyncTrack: SyncTrackKey? = null
     private var restoreSyncTrack: SyncTrackKey? = null
-    private var aligning by mutableStateOf(false)
-    private var alignmentStatus by mutableStateOf("")
 
-    /** The decoders: the phone's, and FFmpeg for what they cannot play. */
+    /** FFmpeg playback with any explicit, current-route fallbacks. */
     private lateinit var renderers: HikariRenderersFactory
 
     /** The playback whose chosen torrent dub was switched to. */
@@ -139,7 +148,10 @@ class PlayerActivity : ComponentActivity() {
     private val pipReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.getIntExtra(EXTRA_CONTROL, 0)) {
-                CONTROL_PLAY_PAUSE -> if (player.isPlaying) player.pause() else player.play()
+                CONTROL_PLAY_PAUSE -> {
+                    cancelQuickSyncForPlayIntent()
+                    if (player.isPlaying) player.pause() else player.play()
+                }
                 // The step can be changed in the player, so it is read on every press.
                 CONTROL_REWIND -> player.seekTo((player.currentPosition - seekStepMs()).coerceAtLeast(0))
                 CONTROL_FORWARD -> player.seekTo(player.currentPosition + seekStepMs())
@@ -165,21 +177,7 @@ class PlayerActivity : ComponentActivity() {
         val step = settings.seekStepSec.coerceAtLeast(1) * 1000L
         // The phone's own decoders first; what they cannot play (10-bit H.264, AC3, DTS, TrueHD…) goes to FFmpeg.
         renderers = HikariRenderersFactory(this)
-        player = ExoPlayer.Builder(this, renderers)
-            .setAudioAttributes(
-                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
-                true,
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .setLoadControl(
-                // Start as soon as a second of video is buffered instead of the default 2.5 s.
-                DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
-                    .build(),
-            )
-            .setSeekBackIncrementMs(step)
-            .setSeekForwardIncrementMs(step)
-            .build()
+        player = buildMainPlayer(step, step)
         player.setPlaybackSpeed(settings.defaultSpeed)
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setPreferredTextLanguages("ru", "en")
@@ -206,6 +204,7 @@ class PlayerActivity : ComponentActivity() {
                 } else if (pb == null && current != null && current?.episodeId != s.episode?.id) {
                     current = null
                     clearIncluder()
+                    clearPictureBinding()
                     player.stop()
                     player.clearMediaItems()
                 }
@@ -246,58 +245,115 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun buildMainPlayer(
+        backMs: Long, forwardMs: Long, factory: HikariRenderersFactory = renderers,
+    ): ExoPlayer =
+        ExoPlayer.Builder(this, factory)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+                    .build(),
+            )
+            .setSeekBackIncrementMs(backMs)
+            .setSeekForwardIncrementMs(forwardMs)
+            .build()
+            .also { if (BuildConfig.DEBUG) watchHevcPlayback(it) }
+
+    private fun bindPicture(pb: Playback, positionMs: Long, source: () -> MediaSource) {
+        val media = source()
+        val binding = PictureBinding(pb.token, source)
+        pictureBinding = binding
+        if (retiredVideoPlayer != null) resumePlaybackWhenBound = false
+        player.setMediaSource(media, positionMs)
+    }
+
+    private fun clearPictureBinding() {
+        pictureBinding = null
+    }
+
     private val actions = object : PlayerActions {
+        override fun onVideoOutputBound(bound: Player) {
+            if (bound !== mainPlayer) return
+            val retired = retiredVideoPlayer ?: return
+            retiredVideoPlayer = null
+            retired.release()
+            val resume = resumePlaybackWhenBound
+            resumePlaybackWhenBound = false
+            if (resume && (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || isInPictureInPictureMode))
+                bound.play()
+        }
         override val separateAudio get() = separate?.audio
-        override val syncing get() = aligning
-        override val syncStatus get() = alignmentStatus
-        override fun realign() { current?.let { alignAudio(it) } }
+        override val syncing get() = quickRunning
+        override val syncStatus get() = quickStatus
+        override fun quickSynchronize() = startPlayingSync()
+        override val quickSyncAvailable get() = quickModelAvailable
+        override val quickSyncing get() = quickRunning
+        override fun beforeUserPlayPause() = cancelQuickSyncForPlayIntent()
+        override fun beforeAudioTrackChange() = cancelQuickSyncForRouteIntent()
         override val appliedAudioOffsetMs get() = appliedOffsetMs
-        override val manualAudioSync get() = manualSync
-        override val canAdjustAudioSync get() = syncEditable
-        override val audioSyncTrackGeneration get() = syncGeneration
-        override fun applyManualAudioOffset(token: Int, offsetMs: Long, trackGeneration: Int) =
-            changeManualSync(token, trackGeneration, offsetMs)
-        override fun resetManualAudioOffset(token: Int, trackGeneration: Int) =
-            changeManualSync(token, trackGeneration, null)
         override fun back() = finish()
         override fun next() {
+            cancelQuickSyncForRouteIntent()
             saveProgress()
             if (shortsMode) nextShort() else vm.playNext()
         }
         override fun prev() {
+            cancelQuickSyncForRouteIntent()
             saveProgress()
             if (shortsMode) previousShort() else vm.playPrev()
         }
         override fun playEpisode(id: Long) {
+            cancelQuickSyncForRouteIntent()
             saveProgress()
             vm.playEpisode(id)
         }
-        override fun selectVideo(hoster: Int, video: Int) =
+        override fun selectVideo(hoster: Int, video: Int) {
+            cancelQuickSyncForRouteIntent()
             vm.selectVideo(hoster, video, player.currentPosition) { player.currentPosition.coerceAtLeast(0) to player.playWhenReady }
-        override fun selectVariants(variants: List<Pair<Int, Int>>, pick: QualityPick, byDub: Boolean) =
+        }
+        override fun selectVariants(variants: List<Pair<Int, Int>>, pick: QualityPick, byDub: Boolean) {
+            cancelQuickSyncForRouteIntent()
             vm.selectVariants(variants, pick, byDub, player.currentPosition) {
                 player.currentPosition.coerceAtLeast(0) to player.playWhenReady
             }
+        }
         override fun loadHoster(hoster: Int) {
             vm.loadHoster(hoster, force = true)
         }
         override fun loadAllHosters() = vm.loadAllHosters()
         override fun findIncluder(refresh: Boolean) = vm.findIncluder(refresh)
         override fun applyIncluder(pair: IncluderPair?) {
+            cancelQuickSyncForRouteIntent()
             vm.applyIncluder(pair) { player.currentPosition.coerceAtLeast(0) to player.playWhenReady }
         }
-        override fun retry() = vm.retry(player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0))
-        override fun refreshLink() = vm.retry(
-            player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0), refreshLink = true,
-        )
+        override fun retry() {
+            cancelQuickSyncForRouteIntent()
+            vm.retry(player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0))
+        }
+        override fun refreshLink() {
+            cancelQuickSyncForRouteIntent()
+            vm.retry(
+                player.currentPosition.coerceAtLeast(current?.startPositionMs ?: 0), refreshLink = true,
+            )
+        }
         override fun openWebView(url: String) {
             val s = vm.state.value
             startActivity(WebViewActivity.intent(this@PlayerActivity, url, s.sourceId, s.animeTitle))
         }
-        override fun chooseExternalAudio(track: eu.kanade.tachiyomi.animesource.model.Track) =
+        override fun chooseExternalAudio(track: eu.kanade.tachiyomi.animesource.model.Track) {
+            cancelQuickSyncForRouteIntent()
             vm.chooseExternalAudio(track, player.currentPosition.coerceAtLeast(0))
+        }
 
-        override fun keepOwnAudio() = vm.keepOwnAudio()
+        override fun keepOwnAudio() {
+            cancelQuickSyncForRouteIntent()
+            vm.keepOwnAudio()
+        }
 
         override fun openExternal() {
             val s = vm.state.value
@@ -347,32 +403,347 @@ class PlayerActivity : ComponentActivity() {
             }
     }
 
-    private val listener = object : Player.Listener {
-        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-            // Only a seek on the picture invalidates a probe of the scene the viewer left. Internal
-            // source/track transitions or seeks issued to the separate audio player never enter here.
-            if (!shouldReprobeAfterSeek(reason, oldPosition.mediaItemIndex == newPosition.mediaItemIndex,
-                oldPosition.positionMs != newPosition.positionMs, manualSync,
-                alignment?.isActive == true || recheckAfterSeek?.isActive == true)) return
-            val pb = current ?: return
-            stopAlignment()
-            val generation = syncGeneration
-            alignmentStatus = "Перемотка. Проверяем новую сцену…"
-            val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-                delay(500) // Coalesce a scrub gesture; never start multiple wide searches during dragging.
-                if (recheckAfterSeek !== coroutineContext[Job] || current?.token != pb.token ||
-                    !acceptsAutoSync(generation, syncGeneration, manualSync)) return@launch
-                recheckAfterSeek = null
-                refreshSyncControls() // A buffering decoder instead restarts once on READY.
+    // All playback ownership stays on Main. The worker receives only immutable source inputs.
+    private class QuickSyncRun(
+        val key: hikari.syncnet.bg.ShadowKey,
+        val playback: Playback,
+        val pause: QuickSyncPause,
+        val startedAt: Long,
+        val routeMatches: () -> Boolean,
+        val selectionMatches: () -> Boolean,
+    )
+
+    @Volatile private var quickInput: Pair<hikari.syncnet.bg.ShadowKey, PlayingStreams>? = null
+    private var quickRun: QuickSyncRun? = null
+    private var quickPulseJob: Job? = null
+    private var quickStatus by mutableStateOf("")
+    private var quickRunning by mutableStateOf(false)
+    private val quickModelAvailable by lazy(LazyThreadSafetyMode.NONE) {
+        runCatching { assets.open(hikari.syncnet.V4Default.ASSET).use { true } }.getOrDefault(false)
+    }
+    private var quickReader: hikari.syncnet.bg.ShadowPlayback<PlayingFinding>? = null
+    private val quickPolicy = hikari.syncnet.bg.ShadowPolicy.pausedOneShot()
+
+    private fun quickReader(): hikari.syncnet.bg.ShadowPlayback<PlayingFinding> =
+        quickReader ?: hikari.syncnet.bg.ShadowPlayback<PlayingFinding>(
+            work = { key, guard ->
+                val input = quickInput?.takeIf { it.first == key }?.second
+                    ?: throw CancellationException("route changed")
+                runPlayingSync(key, guard, input)
+            },
+            policy = quickPolicy,
+            onResult = ::receiveQuickFinding,
+        ).also { quickReader = it }
+
+    private fun receiveQuickFinding(key: hikari.syncnet.bg.ShadowKey, finding: PlayingFinding) {
+        val run = quickRun?.takeIf { it.key == key } ?: return
+        val picture = player
+        val audio = separate?.audio ?: picture
+        if (!fastSyncForeground() || !run.selectionMatches() || !run.pause.ownsPausedRoute(picture, audio)) {
+            endPlayingSync("Воспроизведение изменилось. Сдвиг не изменён.")
+            return
+        }
+        val elapsed = SystemClock.elapsedRealtime() - run.startedAt
+        val offset = (OneTapOffsetDecision.chooseSingleWide(finding) as? OneTapOffsetDecision.Outcome.Apply)?.offsetMs
+        Diag.i("Player", "HikariSyncNet: button mode=fast_paused, elapsedMs=$elapsed, startBufferWaitMs=0" +
+            ", reads=" + quickReader?.stats()?.lastUsage?.seeks + ", result=" + finding.wideStatus.name)
+        if (offset == null) {
+            endPlayingSync(finding.text, resumeQuick = true)
+            return
+        }
+
+        // Retire the capture lease before setMediaSource/seek emits a discontinuity. Validate
+        // immediately before applying; nothing off the main looper can edit a renderer.
+        endPlayingSync()
+        val applied = run.selectionMatches() && fastSyncForeground() && run.pause.ownsPausedRoute(player, audio) &&
+            applyPlaybackOffset(run.playback, offset.toLong())
+        if (!run.routeMatches() || !fastSyncForeground()) return
+        if (applied) {
+            val value = when {
+                offset > 0 -> "озвучка на ${offset} мс раньше"
+                offset < 0 -> "озвучка на ${-offset} мс позже"
+                else -> "звук совпадает, сдвиг 0 мс"
             }
-            recheckAfterSeek = job
-            job.start()
+            quickStatus = "Быстрая синхронизация: $value."
+            Diag.i("Player", "HikariSyncNet: applied mode=fast_paused, ms=$offset, elapsedMs=$elapsed")
+        } else {
+            quickStatus = "Не удалось применить найденный сдвиг. Звук не изменён."
+        }
+        // Only the unchanged picture resumes. The donor follows its clock after a rebind.
+        run.pause.restorePicture(player)
+    }
+
+    private fun fastSyncForeground(): Boolean =
+        !inPip && !isInPictureInPictureMode && !isFinishing && !isDestroyed &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+    private fun cancelQuickSyncForPlayIntent() =
+        endPlayingSync("Синхронизация отменена действием плеера. Сдвиг не изменён.")
+
+    private fun cancelQuickSyncForRouteIntent(resumeOld: Boolean = true) =
+        endPlayingSync("Изменилась серия, источник или дорожка. Сдвиг не изменён.", resumeQuick = resumeOld)
+
+    private fun endPlayingSync(note: String = "", resumeQuick: Boolean = false) {
+        val run = quickRun ?: return
+        val audio = separate?.audio ?: player
+        val resume = resumeQuick && fastSyncForeground() && run.routeMatches() &&
+            !player.isPlayingAd && !audio.isPlayingAd && run.pause.ownsPausedRoute(player, audio)
+        quickRun = null
+        quickInput = null
+        quickReader?.invalidate()
+        quickPulseJob?.cancel()
+        quickPulseJob = null
+        quickStatus = note
+        quickRunning = false
+        if (resume) run.pause.restorePicture(player)
+    }
+
+    private fun quickPeriod(p: Player): Any? {
+        val timeline = p.currentTimeline
+        if (!p.isCurrentMediaItemSeekable || p.isCurrentMediaItemLive || timeline.periodCount != 1 ||
+            timeline.windowCount != 1 || p.currentPeriodIndex != 0) return null
+        val window = timeline.getWindow(0, Timeline.Window())
+        return timeline.getUidOfPeriod(0).takeUnless {
+            window.isPlaceholder || window.isDynamic || window.positionInFirstPeriodUs != 0L
+        }
+    }
+
+    private fun quickPulse() {
+        val run = quickRun ?: return
+        val picture = player
+        val audio = separate?.audio ?: picture
+        if (!fastSyncForeground()) {
+            endPlayingSync("Плеер ушёл в фон. Сдвиг не изменён.")
+            return
+        }
+        if (!run.selectionMatches()) {
+            endPlayingSync("Изменилась серия, источник или дорожка. Сдвиг не изменён.", resumeQuick = true)
+            return
+        }
+        if (!run.pause.ownsPausedRoute(picture, audio)) {
+            cancelQuickSyncForPlayIntent()
+            return
+        }
+        if (SystemClock.elapsedRealtime() - run.startedAt >= quickPolicy.timeoutMs) {
+            endPlayingSync("Не хватило времени прочитать и сравнить кадры. Сдвиг не изменён.", resumeQuick = true)
+            return
+        }
+        val activity = getSystemService(android.app.ActivityManager::class.java)
+        val memory = android.app.ActivityManager.MemoryInfo()
+        activity?.getMemoryInfo(memory)
+        val heat = if (Build.VERSION.SDK_INT >= 29)
+            getSystemService(android.os.PowerManager::class.java)?.currentThermalStatus ?: 0 else 0
+        if (activity == null || memory.lowMemory || activity.isLowRamDevice || heat >= 2) {
+            endPlayingSync("Для сравнения кадров не хватило ресурсов. Сдвиг не изменён.", resumeQuick = true)
+            return
+        }
+        val reader = quickReader()
+        // The user explicitly owns the pause. Never wait for the foreground player to buffer.
+        reader.update(hikari.syncnet.bg.PlaybackPulse(run.key,
+            isPlaying = picture.isPlaying || audio.isPlaying, ready = false, foreground = true,
+            bufferMs = 0, isAd = picture.isPlayingAd || audio.isPlayingAd, explicitPause = true))
+        if (quickRun !== run) return
+        val stats = reader.stats()
+        if (!stats.active && stats.attemptsForKey > 0) {
+            Diag.i("Player", "HikariSyncNet: stop mode=fast_paused, reason=" + stats.lastStop?.name +
+                ", reads=" + stats.lastUsage?.seeks)
+            val note = when (stats.lastStop) {
+                ShadowStop.PLAYBACK_RESUMED -> "Воспроизведение продолжилось."
+                ShadowStop.IO_BUDGET, ShadowStop.DECODE_BUDGET, ShadowStop.LUMA_BUDGET,
+                ShadowStop.SEEK_BUDGET, ShadowStop.DEADLINE -> "Не хватило времени или доступных кадров."
+                else -> "Не удалось прочитать и сравнить кадры."
+            }
+            endPlayingSync("$note Сдвиг не изменён.", resumeQuick = true)
+        }
+    }
+
+    private fun startPlayingSync() {
+        if (quickRun != null) return
+        val startedAt = SystemClock.elapsedRealtime()
+        fun unavailable(why: String) { quickStatus = "$why Сдвиг не изменён." }
+        if (!quickModelAvailable) return unavailable("Модель синхронизации не включена в эту сборку.")
+        val pb = current ?: return unavailable("Видео ещё не готово.")
+        val mix = pb.mix?.takeIf { it.audio !== it.picture }
+            ?: return unavailable("Выберите озвучку из другого источника.")
+        if (!pb.copy(selectAudioUrl = null).canMeasureFrames(null))
+            return unavailable("У выбранной дорожки нет видео с общей шкалой времени.")
+        val picture = player
+        val link = separate
+        val audio = link?.audio ?: picture
+        if (shortsMode || !fastSyncForeground() || picture.isPlayingAd || audio.isPlayingAd ||
+            !readyForQuickSync(pb))
+            return unavailable("Дождитесь загрузки видео и озвучки.")
+        val track = syncTrackNow() ?: return unavailable("Дорожка озвучки пока недоступна.")
+        val format = track.probeFormat((audio as? ExoPlayer)?.audioFormat)
+            ?: return unavailable("Не удалось однозначно определить дорожку озвучки.")
+        // The actual selected native track, not a stale sidecar preference, must share
+        // the donor's video timeline. No visual proof is possible for a separate audio file.
+        if (!pb.copy(selectAudioUrl = null).canMeasureFrames(format.externalAudio?.url))
+            return unavailable("У выбранной дорожки нет видео с общей шкалой времени.")
+        val picturePeriod = quickPeriod(picture)
+            ?: return unavailable("Для видео недоступна точная перемотка по кадрам.")
+        val audioPeriod = quickPeriod(audio)
+            ?: return unavailable("Для озвучки недоступна точная перемотка по кадрам.")
+        val plan = WidePlayingPlan.buildFast(picture.currentPosition, picture.duration, audio.duration)
+            ?: return unavailable("Нет доступного участка для поиска в диапазоне ±60 секунд.")
+
+        val generation = syncGeneration
+        val baselineOffset = appliedOffsetMs
+        val selection = audio.trackSelectionParameters
+        val key = hikari.syncnet.bg.ShadowKey(java.util.UUID.randomUUID().toString(), generation.toLong())
+        fun routeMatches(): Boolean {
+            val state = vm.state.value
+            val latest = state.playback ?: return false
+            val pair = latest.mix ?: return false
+            return player === picture && current?.token == pb.token && latest.token == pb.token &&
+                state.status == null && state.error == null && latest.episodeId == pb.episodeId &&
+                latest.selectAudioUrl == pb.selectAudioUrl && sameOpeningProbeRoute(mix.picture, pair.picture) &&
+                sameOpeningProbeRoute(mix.audio, pair.audio)
+        }
+        fun selectionMatches(): Boolean = routeMatches() && separate === link && syncGeneration == generation &&
+            appliedOffsetMs == baselineOffset && audio.trackSelectionParameters == selection &&
+            quickPeriod(picture) == picturePeriod && quickPeriod(audio) == audioPeriod &&
+            !picture.isPlayingAd && !audio.isPlayingAd && syncTrackNow()?.let {
+                it == track && sameProbeTrack(format, it.probeFormat((audio as? ExoPlayer)?.audioFormat))
+            } == true
+
+        val torrent = if (listOf(mix.picture, mix.audio).any { TorrServerClient.streamTarget(it.video.videoUrl) != null })
+            vm.torrentStreamClient else null
+        // No running reader sees this input until both renderers have received the pause.
+        val pause = QuickSyncPause(picture, audio)
+        pause.pause()
+        quickRun = QuickSyncRun(key, pb, pause, startedAt, ::routeMatches, ::selectionMatches)
+        quickInput = key to PlayingStreams(applicationContext, mix.picture, mix.audio,
+            mix.picture.mime == null && triedAsHls,
+            mix.audio.mime == null && format.containerMimeType == MimeTypes.APPLICATION_M3U8,
+            torrent, emptyList(), pb.episodeId.toString(), fastWidePlan = plan)
+        quickStatus = "Синхронизируем озвучку…"
+        quickRunning = true
+        // LAZY lets an immediate synchronous failure cancel the correct owner Job.
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            while (isActive && quickRun?.key == key) {
+                quickPulse()
+                delay(180)
+            }
+        }
+        quickPulseJob = job
+        job.start()
+    }
+
+    private fun reopenPictureWithDecoder(
+        failed: ExoPlayer, binding: PictureBinding, positionMs: Long, wasPlaying: Boolean,
+        factory: HikariRenderersFactory,
+    ): Boolean {
+        if (retiredVideoPlayer != null) return false
+        val replacement = try {
+            val source = binding.build()
+            buildMainPlayer(failed.seekBackIncrement, failed.seekForwardIncrement, factory).also { p ->
+                try {
+                    p.trackSelectionParameters = failed.trackSelectionParameters
+                    p.playbackParameters = failed.playbackParameters
+                    p.volume = failed.volume
+                    p.setMediaSource(source, positionMs)
+                } catch (e: RuntimeException) {
+                    p.release()
+                    throw e
+                }
+            }
+        } catch (_: RuntimeException) {
+            return false
+        }
+        previousAudio = failed.currentTracks.selectedAudioFormat() ?: previousAudio
+        if (separate == null) {
+            selectedAudioFor = -1
+            restoreSyncTrack = activeSyncTrack
+        }
+        // A verified result tied to the old renderer's period must never be published
+        // to the replacement. Its applied offset and the donor player are not reset.
+        endPlayingSync("Сменился декодер воспроизведения. Сдвиг не изменён.")
+        failed.removeListener(listener)
+        retiredVideoPlayer = failed
+        resumePlaybackWhenBound = wasPlaying
+        renderers = factory
+        player = replacement
+        separate?.rebindVideo(replacement)
+        replacement.addListener(listener)
+        replacement.prepare()
+        // Compose will attach the surface, then release the old player and restore play intent.
+        // Keeping the retired instance alive until detachment avoids PlayerView calls after release.
+        return true
+    }
+
+    private fun restoreDefaultDecoderPreferences() {
+        if (renderers.videoPreference == HikariDecoderPreference.FFMPEG_FIRST &&
+            renderers.audioPreference == HikariDecoderPreference.FFMPEG_FIRST) return
+        val old = player
+        val factory = HikariRenderersFactory(this)
+        val replacement = runCatching {
+            buildMainPlayer(old.seekBackIncrement, old.seekForwardIncrement, factory).also {
+                it.trackSelectionParameters = old.trackSelectionParameters
+                it.playbackParameters = old.playbackParameters
+                it.volume = old.volume
+            }
+        }.getOrNull() ?: return
+        old.removeListener(listener)
+        if (retiredVideoPlayer == null) retiredVideoPlayer = old else old.release()
+        resumePlaybackWhenBound = false
+        renderers = factory
+        player = replacement
+        replacement.addListener(listener)
+    }
+
+    private fun platformRendererCanHandle(target: ExoPlayer, format: Format): Boolean =
+        (0 until target.rendererCount).any { index ->
+            val renderer = target.getRenderer(index)
+            renderer !is FfmpegVideoRenderer && renderer !is FfmpegAudioRenderer &&
+                ((format.sampleMimeType?.startsWith("video/") == true && renderer.trackType == C.TRACK_TYPE_VIDEO) ||
+                 (format.sampleMimeType?.startsWith("audio/") == true && renderer.trackType == C.TRACK_TYPE_AUDIO)) &&
+                runCatching {
+                    androidx.media3.exoplayer.RendererCapabilities.getFormatSupport(renderer.capabilities.supportsFormat(format)) ==
+                        C.FORMAT_HANDLED
+                }.getOrDefault(false)
+        }
+
+    private fun retryFfmpegFailure(error: PlaybackException, pb: Playback): Boolean {
+        if (error.errorCode !in DECODER_ERRORS) return false
+        val exoError = error as? ExoPlaybackException ?: return false
+        if (exoError.type != ExoPlaybackException.TYPE_RENDERER) return false
+        val format = exoError.rendererFormat ?: return false
+        val index = exoError.rendererIndex
+        val active = player
+        if (index !in 0 until active.rendererCount || !platformRendererCanHandle(active, format)) return false
+        val factory = when (active.getRenderer(index)) {
+            is FfmpegVideoRenderer -> HikariRenderersFactory(this, videoPreference = HikariDecoderPreference.PLATFORM_ONLY,
+                audioPreference = renderers.audioPreference)
+            is FfmpegAudioRenderer -> HikariRenderersFactory(this, videoPreference = renderers.videoPreference,
+                audioPreference = HikariDecoderPreference.PLATFORM_ONLY)
+            else -> return false
+        }
+        val binding = pictureBinding?.takeIf { it.token == pb.token && it.token == vm.state.value.playback?.token } ?: return false
+        val resume = active.playWhenReady || quickRun?.pause?.wasPlaying(active) == true
+        val retry = pb.atDecoderFailure(active.currentPosition, resume)
+        val restored = reopenPictureWithDecoder(active, binding, retry.startPositionMs, retry.resumePlaying,
+            factory)
+        if (restored) Diag.i("Player", "FFmpeg отказал; тот же поток повторяем системным декодером")
+        return restored
+    }
+
+    private val listener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) cancelQuickSyncForPlayIntent()
+        }
+
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || oldPosition.periodUid != newPosition.periodUid) {
+                endPlayingSync("Позиция видео изменилась. Сдвиг не изменён.", resumeQuick = true)
+            }
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
             if (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_TIMELINE_CHANGED) ||
                 events.contains(Player.EVENT_TRACK_SELECTION_PARAMETERS_CHANGED) ||
-                events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)) refreshSyncControls()
+                events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)) refreshSyncTrack()
+            if (quickRun != null) quickPulse()
         }
 
         // Restore the exact donor once, then let Media3 handle later user selections.
@@ -462,6 +833,8 @@ class PlayerActivity : ComponentActivity() {
 
         override fun onPlayerError(error: PlaybackException) {
             val pb = current ?: return
+            if (retryFfmpegFailure(error, pb)) return
+            endPlayingSync("Воспроизведение прервалось. Сдвиг не изменён.")
             // It did not start, so it is not reading the previous stream either: that torrent can be closed.
             vm.streamReleased(pb.token)
             if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
@@ -492,10 +865,13 @@ class PlayerActivity : ComponentActivity() {
             }
             // A decoder of the phone took the video and failed on it (10-bit H.264): again from here, with FFmpeg.
             val videoType = rendererFormat(error)?.sampleMimeType?.takeIf { it.startsWith("video/") }
-            if (error.errorCode in DECODER_ERRORS && videoType != null && videoType !in renderers.softwareVideo) {
+            if (error.errorCode in DECODER_ERRORS && videoType != null && videoType !in renderers.softwareVideo &&
+                renderers.videoPreference != HikariDecoderPreference.PLATFORM_ONLY &&
+                io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.supportsFormat(videoType)) {
+                val retry = pb.atDecoderFailure(player.currentPosition, player.playWhenReady)
                 renderers.softwareVideo = renderers.softwareVideo + videoType
-                Diag.i("Player", "Видео $videoType играет FFmpeg: декодер телефона не справился")
-                prepare(pb.copy(startPositionMs = player.currentPosition.coerceAtLeast(pb.startPositionMs)), asHls = triedAsHls)
+                Diag.i("Player", "Декодер $videoType отказал (" + error.errorCodeName + "); повторяем тот же поток через FFmpeg")
+                prepare(retry, asHls = triedAsHls)
                 return
             }
             val parsing = error.errorCode in PARSING_ERRORS
@@ -531,24 +907,14 @@ class PlayerActivity : ComponentActivity() {
         Diag.e("Player", "Воспроизведение прервано (${error.errorCodeName})$where", error)
     }
 
-    private fun stopAlignment() {
-        syncGeneration++
-        recheckAfterSeek?.cancel()
-        recheckAfterSeek = null
-        alignment?.cancel()
-        alignment = null
-        aligning = false
-    }
-
     private fun clearIncluder(keepSync: Boolean = false) {
-        stopAlignment()
+        endPlayingSync("Изменилась серия, источник или дорожка. Сдвиг не изменён.")
+        syncGeneration++
         nativeReference = null
-        syncEditable = false
         if (!keepSync) {
             activeSyncTrack = null
-            manualSync = false
             appliedOffsetMs = 0L
-            alignmentStatus = ""
+            quickStatus = ""
         }
         restoreSyncTrack = if (keepSync) activeSyncTrack else null
         transport?.cancel()
@@ -562,16 +928,18 @@ class PlayerActivity : ComponentActivity() {
         return (link?.audio ?: player).currentTracks.selectedSyncTrack(mix.audio.syncTrackLayout(merged = link == null))
     }
 
-    private fun readyToEdit(pb: Playback): Boolean {
+    private fun readyForQuickSync(pb: Playback): Boolean {
         val mix = pb.mix ?: return false
         val sound = separate?.audio ?: player
-        return mix.audio !== mix.picture && vm.state.value.playback?.token == pb.token &&
+        val state = vm.state.value
+        return mix.audio !== mix.picture && state.playback?.token == pb.token &&
+            state.status == null && state.error == null &&
             player.playbackState == Player.STATE_READY && sound.playbackState == Player.STATE_READY &&
             player.isCurrentMediaItemSeekable && sound.isCurrentMediaItemSeekable &&
             !player.isCurrentMediaItemLive && !sound.isCurrentMediaItemLive
     }
 
-    private fun refreshSyncControls() {
+    private fun refreshSyncTrack() {
         val pb = current
         val mix = pb?.mix
         val sound = separate?.audio ?: player
@@ -579,54 +947,25 @@ class PlayerActivity : ComponentActivity() {
             vm.state.value.playback?.token == pb.token && player.playbackState == Player.STATE_READY &&
             sound.playbackState == Player.STATE_READY
         val track = if (ready) syncTrackNow() else null
-        syncEditable = pb != null && track != null && readyToEdit(pb)
         if (!ready || pb == null || mix == null || track == null) return
         // An explicitly restored track may become selected one event *after* Media3 reports READY.
         // Do not mistake the momentary default track for a user change during that handoff.
         val restoring = restoreSyncTrack
         if (restoring != null && track != restoring) {
             val requested = sound.currentTracks.syncOverride(restoring, mix.audio.syncTrackLayout(merged = separate == null))
-            if (requested != null && sound.trackSelectionParameters.overrides.values.any { it == requested }) {
-                syncEditable = false
-                return
-            }
+            if (requested != null && sound.trackSelectionParameters.overrides.values.any { it == requested }) return
         }
         restoreSyncTrack = null
         val previous = activeSyncTrack
         if (previous != track) {
+            // The first track needs no shift. Later changes cannot inherit another track's correction.
             activeSyncTrack = track
-            stopAlignment()
-            manualSync = false
-            alignmentStatus = ""
+            endPlayingSync("Озвучка изменилась. Сдвиг не перенесён на новую дорожку.", resumeQuick = true)
+            syncGeneration++
             if (previous != null && appliedOffsetMs != 0L) {
-                // A new embedded track can have a different timeline even if its language and label match.
                 applyPlaybackOffset(pb, 0)
-                if (player.playbackState != Player.STATE_READY) return
+                quickStatus = ""
             }
-        }
-        if (!manualSync && alignment == null) alignAudio(pb)
-    }
-
-    // Only the explicit Apply/Auto actions reach playback; editing the panel's draft never flushes the buffer.
-    private fun changeManualSync(token: Int, generation: Int, value: Long?) {
-        val pb = current ?: return
-        if (!acceptsSyncEdit(token, pb.token, generation, syncGeneration, readyToEdit(pb)) ||
-            activeSyncTrack == null || syncTrackNow() != activeSyncTrack) return
-        stopAlignment()
-        manualSync = value != null
-        if (value != null) {
-            val shift = manualSyncValue(value)
-            alignmentStatus = when {
-                shift > 0L -> "Вручную: звук раньше на ${shift} мс"
-                shift < 0L -> "Вручную: звук позже на ${-shift} мс"
-                else -> "Вручную: без сдвига"
-            }
-            applyPlaybackOffset(pb, shift)
-        } else {
-            // No old correction survives an inconclusive re-measurement after a reset.
-            alignmentStatus = ""
-            applyPlaybackOffset(pb, 0L)
-            if (readyToEdit(pb)) alignAudio(pb)
         }
     }
 
@@ -641,9 +980,9 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun startSeparate(pb: Playback, offset: Long, position: Long, play: Boolean) {
-        val mix = pb.mix ?: return
-        if (current?.token != pb.token || separate != null) return
+    private fun startSeparate(pb: Playback, offset: Long, position: Long, play: Boolean): Boolean {
+        val mix = pb.mix ?: return false
+        if (current?.token != pb.token || separate != null) return false
         val trackToRestore = activeSyncTrack ?: syncTrackNow()
         previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
         val sound = ExoPlayer.Builder(this, HikariRenderersFactory(this)).build()
@@ -665,7 +1004,8 @@ class PlayerActivity : ComponentActivity() {
             override fun onEvents(player: Player, events: Player.Events) {
                 if (separate === link && (events.contains(Player.EVENT_TRACKS_CHANGED) ||
                     events.contains(Player.EVENT_TIMELINE_CHANGED) || events.contains(Player.EVENT_TRACK_SELECTION_PARAMETERS_CHANGED) ||
-                    events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) refreshSyncControls()
+                    events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) refreshSyncTrack()
+                if (quickRun != null) quickPulse()
             }
             override fun onTracksChanged(tracks: Tracks) {
                 if (chosen || separate !== link) return
@@ -685,6 +1025,7 @@ class PlayerActivity : ComponentActivity() {
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (separate !== link) return
+                endPlayingSync("Воспроизведение озвучки прервалось. Сдвиг не изменён.")
                 if (!retried && a.mime == null && error.errorCode in PARSING_ERRORS) {
                     retried = true
                     openAudio()
@@ -693,8 +1034,11 @@ class PlayerActivity : ComponentActivity() {
                 vm.includerFailed(pb.token, player.currentPosition, player.playWhenReady, "Озвучка «${a.choice.label}» · " + describe(error), FailedMixSide.Audio)
             }
         })
-        val video = mediaSource(v.video, v.headers, v.client, v.mime, triedAsHls && v.mime == null, includeAudio = false)
-        player.setMediaSource(FilteringMediaSource(video, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT)), position.coerceAtLeast(0))
+        val hls = triedAsHls && v.mime == null
+        bindPicture(pb, position.coerceAtLeast(0)) {
+            val video = mediaSource(v.video, v.headers, v.client, v.mime, hls, includeAudio = false)
+            FilteringMediaSource(video, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT))
+        }
         player.prepare()
         player.playWhenReady = play
         openAudio()
@@ -705,204 +1049,47 @@ class PlayerActivity : ComponentActivity() {
                 link.follow()
             }
         }
+        return true
     }
 
-    private fun alignAudio(pb: Playback) {
-        val mix = pb.mix ?: return
-        if (manualSync || mix.audio === mix.picture || alignment?.isActive == true || recheckAfterSeek?.isActive == true) return
-        val generation = syncGeneration
-        alignmentStatus = ""
-        aligning = true
-        // Set the owner before it runs. A cancelled measurement must not clear a newer one's indicator.
-        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                measureAlignment(pb, generation)
-            } finally {
-                if (alignment === coroutineContext[Job]) aligning = false
-            }
-        }
-        alignment = job
-        job.start()
-    }
-
-    private suspend fun measureAlignment(request: Playback, generation: Int) {
-        val started = SystemClock.elapsedRealtime()
-        val length = player.duration
-        val opening = PlayerSyncSchedule.opening { vm.syncOpening(request, length) }
-        val pb = vm.state.value.playback?.takeIf { it.token == request.token && it.episodeId == request.episodeId } ?: return
-        val mix = pb.mix ?: return
-        val link = separate
-        val sound = link?.audio ?: player
-        val layout = mix.audio.syncTrackLayout(merged = link == null)
-        val selectedKey = sound.currentTracks.selectedSyncTrack(layout)
-
-        fun wanted(): Boolean {
-            if (!acceptsAutoSync(generation, syncGeneration, manualSync) || player.playbackState == Player.STATE_ENDED) return false
-            val now = vm.state.value.playback ?: return false
-            return current?.token == pb.token && now.token == pb.token && now.episodeId == pb.episodeId &&
-                now.mix?.picture?.video === mix.picture.video && now.mix?.audio?.video === mix.audio.video &&
-                now.selectAudioUrl == pb.selectAudioUrl && (separate?.audio ?: player) === sound
-        }
-
-        if (!wanted()) return
-        val selected = selectedKey?.probeFormat((sound as? ExoPlayer)?.audioFormat)
-        if (selected == null) {
-            alignmentStatus = "Синхронизация не подтверждена: ${SyncProbeIssue.TRACK_CHANGED.label}. Сдвиг не изменён."
-            return
-        }
-        val markedAudio = selected.externalAudio
-        val external = markedAudio?.url
-        val scenes = IncluderSync.syncScenes(player.currentPosition, length, mix.picture.video.timestamps, opening)
-        val schedule = PlayerSyncSchedule(
-            length, lowRam = getSystemService(ActivityManager::class.java)?.isLowRamDevice != false,
-            processors = Runtime.getRuntime().availableProcessors(),
-            torrent = listOf(mix.picture, mix.audio).any {
-                it.torrentHash != null || it.choice.torrent || TorrServerClient.streamTarget(it.video.videoUrl) != null
-            },
-            ready = player.playbackState == Player.STATE_READY && sound.playbackState == Player.STATE_READY,
-        )
-        val limit = SyncReadLimit()
-        fun buffering() = player.playWhenReady &&
-            (player.playbackState == Player.STATE_BUFFERING || sound.playbackState == Player.STATE_BUFFERING)
-        // The separate audio player may confirm an extensionless HLS URL after the picture is ready.
-        // Re-read that exact playback's MIME; a selected track often reports TS/MP4 instead of HLS.
-        fun probeStream(dub: Boolean): IncluderStream {
-            val confirmed = vm.state.value.playback?.takeIf { it.token == pb.token }?.mix ?: mix
-            return if (dub) confirmed.audio else confirmed.picture
-        }
-        fun asHls(dub: Boolean) = if (dub) selected.containerMimeType == MimeTypes.APPLICATION_M3U8 else triedAsHls
-
-        val picture = probeStream(false)
-        val native = nativeReference?.takeIf { it.matches(pb.episodeId, picture) }
-        val reference = picture.planSyncReference(external ?: mix.audio.video.videoUrl, native?.preferred,
-            if (triedAsHls) MimeTypes.APPLICATION_M3U8 else native?.mime)?.let(::SyncReferenceReader)
-
-        suspend fun readSamples(start: Long, dub: Boolean, stream: IncluderStream, input: SyncReferenceInput): FloatArray {
-            if (limit.exhausted) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
-            if (!schedule.canRead(::wanted, ::buffering)) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
-            val file = input.video
-            val mime = if (input.sidecar == null) stream.mime ?: input.mime else input.mime
-            val hls = mime == null && (dub || input.sidecar == null) && asHls(dub)
-            val from = schedule.audioStart(start)
-            suspend fun decode(client: okhttp3.OkHttpClient?): FloatArray {
-                val source = mediaSource(file, stream.headers, client, mime, hls, includeAudio = false, includeText = false,
-                    probeSidecar = input.sidecar, sniffHlsAudio = dub || input.sniffHlsAudio)
-                val clip = ClippingMediaSource.Builder(source)
-                    .setStartPositionMs(from).setEndPositionMs(from + schedule.pcmMs).build()
-                return captionAudio(this@PlayerActivity, clip, from, schedule.pcmMs,
-                    preferred = input.preferred, syncProbe = true, wanted = ::wanted, reportProbeIssues = true,
-                    requireUniqueAudio = input.requireUniqueAudio)
-            }
-
-            val url = file.videoUrl.toHttpUrlOrNull()
-            if (url == null) {
-                val uri = Uri.parse(file.videoUrl)
-                val local = uri.scheme == "content" || uri.scheme == "file"
-                val media = mime?.startsWith("video/") == true || mime?.startsWith("audio/") == true ||
-                    uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() in syncAudioFiles
-                return if (local && media && stream.client == null) decode(null) else throw SyncProbeFailure(SyncProbeIssue.SOURCE)
-            }
-            val client = if (stream.choice.torrent || stream.torrentHash != null) {
-                val active = applicationContext.container.torrServer.status.value
-                if (!active.running || !isSyncTorrent(stream, url, active.base, active.local)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
-                vm.torrentStreamClient
-            } else {
-                if (!isSyncHttp(stream, url)) throw SyncProbeFailure(SyncProbeIssue.SOURCE)
-                stream.client ?: applicationContext.container.videoClient
-            }
-            // The unscoped extension client must not follow a new sidecar or its HLS
-            // subrequests to a different origin with the picture's request headers.
-            val probeClient = if (!dub && input.sidecar != null && stream.client == null) {
-                val origin = stream.video.videoUrl.toHttpUrlOrNull() ?: throw SyncProbeFailure(SyncProbeIssue.SOURCE)
-                client.newBuilder().followRedirects(false).followSslRedirects(false).addInterceptor { chain ->
-                    val target = chain.request().url
-                    if (target.scheme != origin.scheme || target.host != origin.host || target.port != origin.port)
-                        throw SyncProbeFailure(SyncProbeIssue.SOURCE)
-                    chain.proceed(chain.request())
-                }.build()
-            } else client
-            return FrameReadBudget.forAudio(file.videoUrl, limit).use { decode(it.attach(probeClient)) }
-        }
-
-        suspend fun samples(start: Long, dub: Boolean): FloatArray {
-            if (!dub) return reference?.read { readSamples(start, false, probeStream(false), it) }
-                ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
-            val stream = probeStream(true)
-            val file = stream.syncAudioInput(external) ?: throw SyncProbeFailure(SyncProbeIssue.NO_TRACK)
-            val mime = if (file === stream.video) stream.mime else guessMime(file.videoUrl)
-            return readSamples(start, true, stream, SyncReferenceInput(file, mime, markedAudio, selected))
-        }
-
-        suspend fun frames(start: Long, dub: Boolean): List<VideoFrame> {
-            if (limit.exhausted) throw SyncProbeFailure(SyncProbeIssue.BUDGET)
-            if (!schedule.canRead(::wanted, ::buffering)) throw SyncProbeFailure(SyncProbeIssue.TIMEOUT)
-            val stream = probeStream(dub)
-            val torrent = if (TorrServerClient.streamTarget(stream.video.videoUrl) != null) vm.torrentStreamClient else null
-            return captureSyncFrames(
-                this@PlayerActivity, stream, applicationContext.container.videoClient,
-                stream.mime == null && asHls(dub), schedule.frameStart(start), torrentClient = torrent, limit = limit, reportProbeIssues = true,
-            )
-        }
-
-        val result = alignHybrid(
-            scenes, ::samples, frames = if (pb.canMeasureFrames(external)) ::frames else null,
-            wanted = ::wanted, progress = { if (wanted()) alignmentStatus = it },
-            budgetMs = PlayerSyncSchedule.BUDGET_MS - (SystemClock.elapsedRealtime() - started),
-            parallelism = schedule.parallelism,
-        )
-        currentCoroutineContext().ensureActive()
-        if (!wanted() || player.playbackState == Player.STATE_ENDED) return
-        val nowSelected = sound.currentTracks.selectedSyncTrack(layout)
-        if (nowSelected != selectedKey || !sameProbeTrack(selected, nowSelected?.probeFormat((sound as? ExoPlayer)?.audioFormat))) {
-            alignmentStatus = "Аудиодорожка изменилась. Подгоните озвучку заново."
-            return
-        }
-        val match = result.decision as? IncluderHybridSync.Offset
-        val elapsed = SystemClock.elapsedRealtime() - started
-        if (match == null) {
-            Diag.i("Player", "Синхронизация за $elapsed мс · " + result.status)
-            alignmentStatus = "Синхронизация не подтверждена: " + result.status + ". Сдвиг не изменён."
-            if (!inPip && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                Toast.makeText(this@PlayerActivity, alignmentStatus, Toast.LENGTH_LONG).show()
-            }
-            return
-        }
-        val shift = if (kotlin.math.abs(match.offsetMs) < 60) 0L else match.offsetMs
-        val value = if (shift == 0L) "Звук совпадает" else (if (shift > 0) "+" else "") + shift + " мс"
-        alignmentStatus = result.status + " · " + value
-        Diag.i("Player", "Синхронизация за $elapsed мс · " + alignmentStatus)
-        applyPlaybackOffset(pb, shift)
-    }
-
-    private fun applyPlaybackOffset(pb: Playback, shift: Long) {
-        val mix = pb.mix ?: return
-        if (appliedOffsetMs == shift) return
+    /** Hikari's signed shift is absolute donor PTS minus picture PTS, not a delta. */
+    private fun applyPlaybackOffset(pb: Playback, shift: Long): Boolean {
+        val mix = pb.mix?.takeIf { it.audio !== it.picture } ?: return false
+        val latest = vm.state.value.playback ?: return false
+        val pair = latest.mix ?: return false
+        if (shift !in -WidePlayingPlan.RADIUS_MS..WidePlayingPlan.RADIUS_MS ||
+            current?.token != pb.token || latest.token != pb.token || latest.episodeId != pb.episodeId ||
+            latest.selectAudioUrl != pb.selectAudioUrl || !sameOpeningProbeRoute(mix.picture, pair.picture) ||
+            !sameOpeningProbeRoute(mix.audio, pair.audio)) return false
+        if (appliedOffsetMs == shift) return true
         val position = player.currentPosition.coerceAtLeast(0)
         val play = player.playWhenReady
-        appliedOffsetMs = shift
         val link = separate
         if (link != null) {
             link.offsetMs = shift
             link.follow(true)
         } else if (shift < 0) {
-            startSeparate(pb, shift, position, play)
+            if (!startSeparate(pb, shift, position, play)) return false
         } else {
             previousAudio = player.currentTracks.selectedAudioFormat() ?: previousAudio
             selectedAudioFor = -1
             restoreSyncTrack = activeSyncTrack
-            player.setMediaSource(mergedSource(mix, triedAsHls), position)
+            val hls = triedAsHls
+            bindPicture(pb, position) { mergedSource(mix, hls, shift) }
             player.prepare()
             player.playWhenReady = play
         }
+        appliedOffsetMs = shift
+        return true
     }
 
-    private fun mergedSource(mix: IncluderMix, asHls: Boolean): MediaSource {
+    private fun mergedSource(mix: IncluderMix, asHls: Boolean, offsetMs: Long): MediaSource {
         val picture = mix.picture
         val audio = mix.audio
         return includerSource(
             mediaSource(picture.video, picture.headers, picture.client, picture.mime, asHls && picture.mime == null, includeAudio = false),
             mediaSource(audio.video, audio.headers, audio.client, audio.mime, false, includeText = false),
-            appliedOffsetMs,
+            offsetMs,
         )
     }
 
@@ -926,6 +1113,7 @@ class PlayerActivity : ComponentActivity() {
             old.selectAudioUrl == pb.selectAudioUrl
         val retrySeparate = retry && separate != null
         clearIncluder(keepSync = retry)
+        if (old?.token != pb.token) restoreDefaultDecoderPreferences()
         selectedAudioFor = -1
         current = pb
         nativeReference = nextReference
@@ -935,20 +1123,23 @@ class PlayerActivity : ComponentActivity() {
             startSeparate(pb, appliedOffsetMs, pb.startPositionMs, pb.resumePlaying)
             return
         }
-        var source = if (mix == null) {
-            mediaSource(pb.video, pb.headers, pb.restrictedClient, pb.mimeType, asHls)
-        } else if (mix.audio === mix.picture) {
-            val stream = mix.picture
-            mediaSource(stream.video, stream.headers, stream.client, stream.mime, asHls && stream.mime == null)
-        } else {
-            mergedSource(mix, triedAsHls)
-        }
         val activeClip = clip ?: shortsClip?.takeIf { shortsMode && shortsClipToken == pb.token }
-        if (activeClip != null) source = ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
-        player.setMediaSource(
-            source,
-            if (activeClip != null) pb.startPositionMs.coerceIn(0, activeClip.durationMs) else pb.startPositionMs.coerceAtLeast(0),
-        )
+        val start = if (activeClip != null) pb.startPositionMs.coerceIn(0, activeClip.durationMs)
+            else pb.startPositionMs.coerceAtLeast(0)
+        val mixHls = triedAsHls
+        val mixOffset = appliedOffsetMs
+        bindPicture(pb, start) {
+            val source = if (mix == null) {
+                mediaSource(pb.video, pb.headers, pb.restrictedClient, pb.mimeType, asHls)
+            } else if (mix.audio === mix.picture) {
+                val stream = mix.picture
+                mediaSource(stream.video, stream.headers, stream.client, stream.mime, asHls && stream.mime == null)
+            } else {
+                mergedSource(mix, mixHls, mixOffset)
+            }
+            if (activeClip == null) source
+            else ClippingMediaSource(source, activeClip.startMs * 1_000L, activeClip.endMs * 1_000L)
+        }
         player.prepare()
         player.playWhenReady = if (shortsMode) activeClip != null else pb.resumePlaying
     }
@@ -966,7 +1157,7 @@ class PlayerActivity : ComponentActivity() {
         val http = OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers)
         // A Hikari manifest and its child playlists/tracks must use the same restricted HTTPS client.
         val dataSource = if (restricted != null) http else DefaultDataSource.Factory(this, http)
-        val factory = DefaultMediaSourceFactory(dataSource)
+        val factory = DefaultMediaSourceFactory(dataSource).setSubtitleParserFactory(HikariSubtitleParserFactory)
         val subtitles = if (includeText) subtitleConfigs(video.subtitleTracks) else emptyList()
         val item = MediaItem.Builder()
             .setUri(Uri.parse(video.videoUrl))
@@ -1054,6 +1245,7 @@ class PlayerActivity : ComponentActivity() {
         shortsClipReady = false
         shortsPrimedToken = -1
         shortsFailureEpisode = -1L
+        clearPictureBinding()
         player.stop()
         player.clearMediaItems()
         val sameEpisode = vm.state.value.animeId == target.animeId && vm.state.value.episode?.id == target.episodeId
@@ -1129,6 +1321,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        cancelQuickSyncForRouteIntent(resumeOld = false)
         saveProgress()
         shortsMode = intent.getBooleanExtra(EXTRA_SHORTS, false)
         requestedOrientation = if (shortsMode) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -1140,17 +1333,32 @@ class PlayerActivity : ComponentActivity() {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onPause() {
+        endPlayingSync("Плеер ушёл в фон. Сдвиг не изменён.")
+        super.onPause()
+    }
+
     override fun onStop() {
+        endPlayingSync("Плеер ушёл в фон. Сдвиг не изменён.")
         super.onStop()
         saveProgress()
-        if (!isInPictureInPictureMode) player.pause()
+        if (!isInPictureInPictureMode) {
+            resumePlaybackWhenBound = false
+            player.pause()
+        }
     }
 
     override fun onDestroy() {
+        endPlayingSync()
+        quickReader?.close()
+        quickReader = null
         saveProgress()
         runCatching { unregisterReceiver(pipReceiver) }
         player.removeListener(listener)
         clearIncluder()
+        clearPictureBinding()
+        retiredVideoPlayer?.release()
+        retiredVideoPlayer = null
         player.release()
         super.onDestroy()
     }
@@ -1166,6 +1374,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
+        if (inPip) endPlayingSync("Плеер открыт в режиме «Картинка в картинке». Сдвиг не изменён.")
         if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
             // The PiP window was dismissed by the user.
             player.pause()
@@ -1401,6 +1610,12 @@ internal fun IncluderStream.syncAudioInput(external: String?): eu.kanade.tachiyo
 
 private val syncAudioFiles = setOf("mka", "m4a", "flac", "aac", "mp3", "oga", "ogg", "opus", "wav")
 
+/** Preserve the same input and client, allowing only Media3's same-stream HLS confirmation. */
+internal fun sameOpeningProbeRoute(before: IncluderStream, now: IncluderStream): Boolean =
+    before === now || (before.video === now.video && before.choice == now.choice &&
+        before.client === now.client && before.headers == now.headers && before.torrentHash == now.torrentHash &&
+        (before.mime == now.mime || (before.mime == null && now.mime == MimeTypes.APPLICATION_M3U8)))
+
 /** A separate audio file has its own timeline: the donor's video cannot prove its offset. */
 internal fun Playback.canMeasureFrames(selectedExternal: String?): Boolean {
     val pair = mix ?: return false
@@ -1486,16 +1701,16 @@ internal fun Tracks.hasIncluderTracks(): Boolean =
     listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).all { type -> groups.any { it.type == type && it.isSupported } }
 
 interface PlayerActions {
+    fun onVideoOutputBound(bound: Player) {}
     val separateAudio: Player? get() = null
     val syncing: Boolean get() = false
     val syncStatus: String get() = ""
-    fun realign() {}
+    fun quickSynchronize() {}
+    val quickSyncAvailable: Boolean get() = false
+    val quickSyncing: Boolean get() = false
+    fun beforeUserPlayPause() {}
+    fun beforeAudioTrackChange() {}
     val appliedAudioOffsetMs: Long get() = 0L
-    val manualAudioSync: Boolean get() = false
-    val canAdjustAudioSync: Boolean get() = false
-    val audioSyncTrackGeneration: Int get() = 0
-    fun applyManualAudioOffset(token: Int, offsetMs: Long, trackGeneration: Int) {}
-    fun resetManualAudioOffset(token: Int, trackGeneration: Int) {}
     fun back()
     fun next()
     fun prev()

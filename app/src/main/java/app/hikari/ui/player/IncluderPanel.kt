@@ -69,76 +69,19 @@ internal fun LazyListScope.otherSourceLink(
             }, enabled = state.status == null)
         }
     }
-    if (mix != null && mix.audio !== mix.picture) item(key = "align") {
+    if (audio && mix != null && mix.audio !== mix.picture) item(key = "align") {
         val actions = env.actions
         val status = actions.syncStatus
         if (status.isNotBlank()) PanelHint(status)
-        val generation = actions.audioSyncTrackGeneration
-        if (actions.manualAudioSync) {
-            OptionRow("Вернуть автоподгонку", false,
-                { actions.resetManualAudioOffset(pb.token, generation) },
-                enabled = actions.canAdjustAudioSync && state.status == null)
+        if (!actions.quickSyncAvailable) {
+            PanelHint("Модель синхронизации не включена в эту сборку.")
         } else {
-            OptionRow(if (actions.syncing) "Подгоняем озвучку…" else "Подогнать озвучку заново",
-                false, actions::realign, enabled = !actions.syncing && state.status == null)
+            OptionRow("Быстрая синхронизация", false, {
+                actions.quickSynchronize()
+                // If the selected track cannot be measured, keep the exact reason in the panel.
+                if (actions.quickSyncing) onClose()
+            }, enabled = !actions.quickSyncing && state.status == null)
         }
-        ManualSyncEditor(actions, pb.token, generation, state.status == null)
-    }
-}
-
-/** The value is an absolute timeline offset: a positive value plays the donor sound earlier. */
-private fun syncOffsetLabel(ms: Long): String = when {
-    ms > 0 -> "на ${ms} мс раньше"
-    ms < 0 -> "на ${-ms} мс позже"
-    else -> "без сдвига"
-}
-
-@Composable
-private fun ManualSyncEditor(actions: PlayerActions, token: Int, generation: Int, ready: Boolean) {
-    val applied = actions.appliedAudioOffsetMs
-    val manual = actions.manualAudioSync
-    val available = ready && actions.canAdjustAudioSync
-    var open by remember(token, generation) { mutableStateOf(false) }
-    // Never carry an uncommitted adjustment across automatic measurements, episodes or track changes.
-    var draft by remember(token, generation, applied, manual) { mutableStateOf(applied) }
-    OptionRow("Ручная подгонка", false, {
-        draft = applied
-        open = !open
-    }, subtitle = (if (manual) "Вручную" else "Авто") + " · " + syncOffsetLabel(applied))
-    if (!open) return
-    if (!available) {
-        PanelHint("Подгонка доступна после загрузки на дорожках с перемоткой.")
-        return
-    }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        PanelHint("Если звук запаздывает, выберите «Раньше». Сдвиг изменится только после применения.")
-        // Use the same signed convention as the runtime, including for a single 50 ms nudge.
-        for (step in listOf(50L, 1_000L)) {
-            val label = if (step == 50L) "50 мс" else "1 с"
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SyncStepButton("Раньше на " + label, Modifier.weight(1f), draft < MANUAL_SYNC_LIMIT_MS) {
-                    draft = (draft + step).coerceAtMost(MANUAL_SYNC_LIMIT_MS)
-                }
-                SyncStepButton("Позже на " + label, Modifier.weight(1f), draft > -MANUAL_SYNC_LIMIT_MS) {
-                    draft = (draft - step).coerceAtLeast(-MANUAL_SYNC_LIMIT_MS)
-                }
-            }
-        }
-        OptionRow("Применить сдвиг", false, {
-            open = false
-            actions.applyManualAudioOffset(token, draft, generation)
-        }, subtitle = "После применения: " + syncOffsetLabel(draft), enabled = !manual || draft != applied)
-    }
-}
-
-@Composable
-private fun SyncStepButton(text: String, modifier: Modifier, enabled: Boolean, onClick: () -> Unit) {
-    Row(modifier.clip(RoundedCornerShape(corner(12))).background(GlassFill)
-        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-        .heightIn(min = 48.dp).padding(horizontal = 4.dp),
-        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        Text(text, color = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
-            textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge)
     }
 }
 

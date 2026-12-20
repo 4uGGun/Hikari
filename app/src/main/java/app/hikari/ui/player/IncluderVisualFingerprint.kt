@@ -209,7 +209,15 @@ internal object IncluderVisualFingerprint {
         return best
     }
 
-    fun match(picture: List<VideoFrame>, audio: List<VideoFrame>, maxLagMs: Long = 12_000L): VisualMatch? {
+    // The opening-only policy needs actual matched points to choose a short refinement window.
+    internal data class OpeningEvidence(val match: VisualMatch, val anchors: List<Long>, val onsets: List<Long>)
+
+    fun match(picture: List<VideoFrame>, audio: List<VideoFrame>, maxLagMs: Long = 12_000L): VisualMatch? =
+        matchOpeningEvidence(picture, audio, maxLagMs)?.match
+
+    internal fun matchOpeningEvidence(
+        picture: List<VideoFrame>, audio: List<VideoFrame>, maxLagMs: Long,
+    ): OpeningEvidence? {
         if (maxLagMs < 0) return null
         val a = sequence(picture) ?: return null
         val b = sequence(audio) ?: return null
@@ -241,6 +249,9 @@ internal object IncluderVisualFingerprint {
         if (margin < 0.15 || (runner.size >= 3 && runner.size * 3 >= best.size)) return null
         val confidence = 0.55 * (1.0 - best.map { it.distance }.average()) + 0.30 * coverage + 0.15 * margin
         if (confidence < 0.65) return null
-        return VisualMatch(offset, confidence, best.size, coverage, margin, step)
+        return OpeningEvidence(
+            VisualMatch(offset, confidence, best.size, coverage, margin, step),
+            best.map { it.time }, best.filter { it.onset }.map { it.time },
+        )
     }
 }

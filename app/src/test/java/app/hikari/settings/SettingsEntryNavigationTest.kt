@@ -55,6 +55,12 @@ class SettingsEntryNavigationTest {
         compose.runOnIdle { assertEquals(listOf("journal"), destinations) }
     }
 
+    @Test fun retiredEngineChooserIsNotInSettings() {
+        showSettings()
+        compose.onNodeWithText("Движок воспроизведения").assertDoesNotExist()
+        compose.onNodeWithText("Плеер").assertDoesNotExist()
+    }
+
     @Test fun catalogStillOpensItsOwnSettingsGroup() {
         showSettings()
         compose.onNodeWithText("Каталог и профиль").performClick()

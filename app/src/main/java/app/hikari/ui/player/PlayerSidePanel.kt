@@ -308,10 +308,12 @@ internal fun PanelContent(
                 otherSourceLink(env, audio = true, navigate, onClose)
                 if (dubs.isEmpty()) {
                     if (groups.isEmpty()) item { PanelHint("Нет дополнительных дорожек") }
-                    trackOptions(groups, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка")
+                    trackOptions(groups, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка",
+                        onBeforePick = actions::beforeAudioTrackChange)
                     return@SidePanel
                 }
-                trackOptions(if (reopening) ownBefore else own, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка", active = !reopening) {
+                trackOptions(if (reopening) ownBefore else own, soundPlayer, C.TRACK_TYPE_AUDIO, "Дорожка",
+                    active = !reopening, onBeforePick = actions::beforeAudioTrackChange) {
                     actions.keepOwnAudio()
                 }
                 // The torrent's dubs in files of their own, in their places: loaded one (chosen), loading, or to load.
@@ -327,7 +329,10 @@ internal fun PanelContent(
                                 subtitle = trackDetails(group.getTrackFormat(0), C.TRACK_TYPE_AUDIO, named = true),
                                 selected = group.isTrackSelected(0),
                                 enabled = group.isTrackSupported(0),
-                                onClick = { selectTrack(soundPlayer, C.TRACK_TYPE_AUDIO, group, 0) },
+                                onClick = {
+                                    if (!group.isTrackSelected(0)) actions.beforeAudioTrackChange()
+                                    selectTrack(soundPlayer, C.TRACK_TYPE_AUDIO, group, 0)
+                                },
                             )
                             merging -> OptionRow(title = title, subtitle = "Загружается…", selected = true, onClick = {})
                             else -> OptionRow(
@@ -462,6 +467,7 @@ private fun LazyListScope.trackOptions(
     fallback: String,
     /** False — the tracks the video had while it opens again: shown, not chosen. */
     active: Boolean = true,
+    onBeforePick: () -> Unit = {},
     onPick: (Tracks.Group) -> Unit = {},
 ) {
     var n = 0
@@ -478,6 +484,7 @@ private fun LazyListScope.trackOptions(
                     enabled = active && group.isTrackSupported(i),
                     onClick = {
                         if (active) {
+                            if (!group.isTrackSelected(i)) onBeforePick()
                             selectTrack(player, type, group, i)
                             onPick(group)
                         }

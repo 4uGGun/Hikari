@@ -7,7 +7,25 @@ import androidx.media3.common.Player
 import kotlin.math.abs
 
 /** Video owns transport, audio focus and the clock. The second player never drives the first. */
-internal class IncluderAudio(private val video: Player, val audio: Player, var offsetMs: Long) {
+internal class IncluderAudio(private var video: Player, val audio: Player, var offsetMs: Long) {
+    // Runtime overlay only: never mutates the manual or saved absolute offset.
+    private data class Overlay(val id: Long,val value:Long,val valid:(Long)->Boolean)
+    private var overlay:Overlay?=null
+    private var previousEffective:Long?=null
+    fun installVerified(id:Long,value:Long,valid:(Long)->Boolean):Boolean {
+        if(overlay!=null||!valid(video.currentPosition))return false
+        overlay=Overlay(id,value,valid);follow(true);return true
+    }
+    fun clearVerified(id:Long){
+        if(overlay?.id!=id)return
+        overlay=null;follow(true)
+    }
+    private fun effective(position:Long):Long{
+        val candidate=overlay?:return offsetMs
+        if(candidate.valid(position))return candidate.value
+        overlay=null
+        return offsetMs
+    }
     private var waitingForStart = false
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -32,7 +50,11 @@ internal class IncluderAudio(private val video: Player, val audio: Player, var o
     }
 
     fun follow(seek: Boolean = false) {
-        val target = video.currentPosition + offsetMs
+        val position=video.currentPosition
+        val activeOffset=effective(position)
+        val changed=previousEffective!=null && previousEffective!=activeOffset
+        previousEffective=activeOffset
+        val target = position + activeOffset
         val beyondEnd = audio.duration != C.TIME_UNSET && target >= audio.duration
         val play = video.isPlaying && target >= 0 && !beyondEnd
         if (!play && audio.playWhenReady) audio.pause()
@@ -44,7 +66,7 @@ internal class IncluderAudio(private val video: Player, val audio: Player, var o
         if (beyondEnd) return
         // Explicit seeks/offset changes, plus one seek when crossing a delayed dub's start. The
         // latter compensates for timer granularity without repeatedly flushing a buffering decoder.
-        val reposition = seek || (waitingForStart && target > 0)
+        val reposition = changed || seek || (waitingForStart && target > 0)
         waitingForStart = false
         if (reposition) audio.seekTo(target)
         val base = video.playbackParameters
@@ -59,7 +81,19 @@ internal class IncluderAudio(private val video: Player, val audio: Player, var o
         if (play && !audio.playWhenReady && audio.playbackState != Player.STATE_ENDED) audio.play()
     }
 
+    /** Rebind only the picture renderer after a GPU failure; retain donor source, track and clock offset. */
+    internal fun rebindVideo(replacement: Player) {
+        if (video === replacement) return
+        video.removeListener(listener)
+        video = replacement
+        video.addListener(listener)
+        audio.volume = replacement.volume
+        audio.playbackParameters = replacement.playbackParameters
+        follow()
+    }
+
     fun release() {
+        overlay=null
         video.removeListener(listener)
         audio.removeListener(listener)
         audio.release()
